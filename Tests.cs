@@ -777,6 +777,15 @@ namespace DesktopContainer.Tests
                     AssertTrue(!MenuContainsPrefix(trayMenu, "Lock Container Positions"), "Tray menu excludes individual Lock Layout item");
                     AssertTrue(!MenuContainsPrefix(trayMenu, "Auto-Disable Desktop Snap-to-Grid"), "Tray menu excludes individual Auto-Disable Snap-to-Grid item");
 
+                    AssertEqual(
+                        "\"C:\\Apps\\Desktop Container.exe\"",
+                        StartupRegistration.BuildCommandLine(@"C:\Apps\Desktop Container.exe", ConfigStore.GetDefaultConfigPath()),
+                        "Startup command omits the default config argument");
+                    AssertEqual(
+                        "\"C:\\Apps\\Desktop Container.exe\" --config \"C:\\Data\\containers.json\"",
+                        StartupRegistration.BuildCommandLine(@"C:\Apps\Desktop Container.exe", @"C:\Data\containers.json"),
+                        "Startup command preserves a custom config path");
+
                     // Dedicated SettingsDialog popup manages all global settings, fires live preview, resets defaults, and persists
                     AppConfig initialCfg = ConfigStore.Load(tempPath);
                     using (SettingsDialog dlg = new SettingsDialog(initialCfg))
@@ -785,6 +794,7 @@ namespace DesktopContainer.Tests
                         AssertEqual(60, dlg.OverlayOpacityPercent, "SettingsDialog loads initial 60% opacity");
                         AssertEqual(0, dlg.DesktopIconSize, "SettingsDialog loads initial DesktopIconSize=0 (keep current)");
                         AssertTrue(dlg.HideVeilOnHover, "SettingsDialog loads initial HideVeilOnHover");
+                        AssertTrue(!dlg.StartOnWindowsLogin, "SettingsDialog defaults StartOnWindowsLogin to false");
                         AssertTrue(dlg.SnapContainers, "SettingsDialog loads initial SnapContainers");
                         AssertEqual(10, dlg.SnapDistance, "SettingsDialog loads initial SnapDistance=10");
 
@@ -800,6 +810,7 @@ namespace DesktopContainer.Tests
                         dlg.AutoExpandContainers = true;
                         dlg.LockLayout = true;
                         dlg.AutoDisableSnapToGrid = false;
+                        dlg.StartOnWindowsLogin = true;
 
                         AssertTrue(previewCount >= 7, "SettingsDialog fires LivePreviewChanged when controls change");
 
@@ -813,6 +824,7 @@ namespace DesktopContainer.Tests
                         AssertTrue(savedCfg.AutoExpandContainers, "SettingsDialog saves AutoExpandContainers=true");
                         AssertTrue(savedCfg.LockLayout, "SettingsDialog saves LockLayout=true");
                         AssertTrue(!savedCfg.AutoDisableSnapToGrid, "SettingsDialog saves AutoDisableSnapToGrid=false");
+                        AssertTrue(savedCfg.StartOnWindowsLogin, "SettingsDialog saves StartOnWindowsLogin=true");
 
                         dlg.ResetToDefaults();
                         AssertEqual("Midnight Slate", dlg.SelectedTheme.Name, "ResetToDefaults restores Midnight Slate");
@@ -820,6 +832,7 @@ namespace DesktopContainer.Tests
                         AssertEqual(60, dlg.OverlayOpacityPercent, "ResetToDefaults restores 60% opacity");
                         AssertEqual(10, dlg.SnapDistance, "ResetToDefaults restores 10px snap distance");
                         AssertTrue(!dlg.LockLayout, "ResetToDefaults restores LockLayout=false");
+                        AssertTrue(!dlg.StartOnWindowsLogin, "ResetToDefaults disables StartOnWindowsLogin");
 
                         // Verify compact small-icon (32 px) cell metrics fit more columns & rows inside the same container
                         ContainerModel compactTest = new ContainerModel { X = 100, Y = 100, Width = 300, Height = 220 };

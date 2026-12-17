@@ -17,6 +17,7 @@ $sources = @(
     (Join-Path $root "AssemblyInfo.cs"),
     (Join-Path $root "Models.cs"),
     (Join-Path $root "ConfigStore.cs"),
+    (Join-Path $root "StartupRegistration.cs"),
     (Join-Path $root "Win32.cs"),
     (Join-Path $root "WallpaperProvider.cs"),
     (Join-Path $root "DesktopManager.cs"),

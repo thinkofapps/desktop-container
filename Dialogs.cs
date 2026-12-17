@@ -187,6 +187,7 @@ namespace DesktopContainer
         private readonly CheckBox _autoExpandCheck;
         private readonly CheckBox _lockLayoutCheck;
         private readonly CheckBox _autoDisableGridCheck;
+        private readonly CheckBox _startOnLoginCheck;
 
         private int _customBackgroundArgb;
         private int _customTitleBarArgb;
@@ -335,6 +336,12 @@ namespace DesktopContainer
             set { _autoDisableGridCheck.Checked = value; }
         }
 
+        public bool StartOnWindowsLogin
+        {
+            get { return _startOnLoginCheck.Checked; }
+            set { _startOnLoginCheck.Checked = value; }
+        }
+
         public SettingsDialog(AppConfig current)
             : this(current, 0)
         {
@@ -351,7 +358,7 @@ namespace DesktopContainer
             ShowInTaskbar = true;
             StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
-            ClientSize = new Size(444, 538);
+            ClientSize = new Size(444, 568);
             BackColor = Color.FromArgb(32, 32, 36);
             ForeColor = Color.FromArgb(242, 244, 248);
             Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
@@ -542,7 +549,7 @@ namespace DesktopContainer
             appearanceCard.Controls.Add(_hideOnHoverCheck);
 
             // --- Card 2: Layout & Behavior ---
-            Panel behaviorCard = CreateCardPanel(new Rectangle(16, 266, 412, 216), cardBg, cardBorder);
+            Panel behaviorCard = CreateCardPanel(new Rectangle(16, 266, 412, 246), cardBg, cardBorder);
             Controls.Add(behaviorCard);
 
             Label behHeader = new Label();
@@ -622,10 +629,17 @@ namespace DesktopContainer
             _autoDisableGridCheck.AutoSize = true;
             behaviorCard.Controls.Add(_autoDisableGridCheck);
 
+            _startOnLoginCheck = new CheckBox();
+            _startOnLoginCheck.Text = "Start Desktop Container when I sign in to Windows";
+            _startOnLoginCheck.Checked = cfg.StartOnWindowsLogin;
+            _startOnLoginCheck.Location = new Point(16, 208);
+            _startOnLoginCheck.AutoSize = true;
+            behaviorCard.Controls.Add(_startOnLoginCheck);
+
             // --- Footer Buttons ---
             Button resetBtn = new Button();
             resetBtn.Text = "Reset Defaults";
-            resetBtn.Location = new Point(16, 495);
+            resetBtn.Location = new Point(16, 525);
             resetBtn.Size = new Size(118, 30);
             resetBtn.FlatStyle = FlatStyle.Flat;
             resetBtn.FlatAppearance.BorderColor = cardBorder;
@@ -637,7 +651,7 @@ namespace DesktopContainer
             Button okBtn = new Button();
             okBtn.Text = "Save";
             okBtn.DialogResult = DialogResult.OK;
-            okBtn.Location = new Point(250, 495);
+            okBtn.Location = new Point(250, 525);
             okBtn.Size = new Size(86, 30);
             okBtn.FlatStyle = FlatStyle.Flat;
             okBtn.FlatAppearance.BorderSize = 0;
@@ -648,7 +662,7 @@ namespace DesktopContainer
             Button cancelBtn = new Button();
             cancelBtn.Text = "Cancel";
             cancelBtn.DialogResult = DialogResult.Cancel;
-            cancelBtn.Location = new Point(342, 495);
+            cancelBtn.Location = new Point(342, 525);
             cancelBtn.Size = new Size(86, 30);
             cancelBtn.FlatStyle = FlatStyle.Flat;
             cancelBtn.FlatAppearance.BorderColor = cardBorder;
@@ -819,6 +833,7 @@ namespace DesktopContainer
             _autoExpandCheck.Checked = false;
             _lockLayoutCheck.Checked = false;
             _autoDisableGridCheck.Checked = true;
+            _startOnLoginCheck.Checked = false;
             UpdateSnapControlsEnabled();
             InvalidateColorSwatches();
             _suppressEvents = false;
@@ -844,6 +859,7 @@ namespace DesktopContainer
             target.AutoExpandContainers = AutoExpandContainers;
             target.LockLayout = LockLayout;
             target.AutoDisableSnapToGrid = AutoDisableSnapToGrid;
+            target.StartOnWindowsLogin = StartOnWindowsLogin;
         }
 
         private void UpdateSnapControlsEnabled()
