@@ -1,0 +1,229 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Runtime.Serialization.Json;
+using System.Text;
+using System.Windows.Forms;
+
+namespace DesktopContainer
+{
+    public static class ConfigStore
+    {
+        public static string GetDefaultConfigPath()
+        {
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "containers.json");
+        }
+
+        public static AppConfig Load(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+            {
+                return CreateDefaultConfig();
+            }
+
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(filePath);
+                if (bytes.Length == 0)
+                {
+                    return CreateDefaultConfig();
+                }
+
+                DataContractJsonSerializer serializer = CreateSerializer();
+                using (MemoryStream ms = new MemoryStream(bytes))
+                {
+                    AppConfig loaded = serializer.ReadObject(ms) as AppConfig;
+                    if (loaded == null)
+                    {
+                        return CreateDefaultConfig();
+                    }
+                    NormalizeConfig(loaded);
+                    return loaded;
+                }
+            }
+            catch
+            {
+                string backupPath = filePath + ".bak";
+                if (File.Exists(backupPath))
+                {
+                    try
+                    {
+                        byte[] bakBytes = File.ReadAllBytes(backupPath);
+                        DataContractJsonSerializer serializer = CreateSerializer();
+                        using (MemoryStream ms = new MemoryStream(bakBytes))
+                        {
+                            AppConfig recovered = serializer.ReadObject(ms) as AppConfig;
+                            if (recovered != null)
+                            {
+                                NormalizeConfig(recovered);
+                                return recovered;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                return CreateDefaultConfig();
+            }
+        }
+
+        public static void Save(string filePath, AppConfig config)
+        {
+            if (string.IsNullOrEmpty(filePath) || config == null)
+            {
+                return;
+            }
+
+            NormalizeConfig(config);
+
+            string dir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            DataContractJsonSerializer serializer = CreateSerializer();
+            string tempPath = filePath + ".tmp";
+            string backupPath = filePath + ".bak";
+
+            using (MemoryStream ms = new MemoryStream())
+            {
+                using (var writer = JsonReaderWriterFactory.CreateJsonWriter(ms, Encoding.UTF8, true, true, "  "))
+                {
+                    serializer.WriteObject(writer, config);
+                    writer.Flush();
+                }
+                File.WriteAllBytes(tempPath, ms.ToArray());
+            }
+
+            if (File.Exists(filePath))
+            {
+                File.Replace(tempPath, filePath, backupPath, true);
+            }
+            else
+            {
+                File.Move(tempPath, filePath);
+            }
+        }
+
+        public static void NormalizeConfig(AppConfig config)
+        {
+            if (config.Version <= 0) config.Version = 1;
+            if (config.IconPadding < 4 || config.IconPadding > 64) config.IconPadding = 12;
+            if (config.SnapDistance < 1 || config.SnapDistance > 200) config.SnapDistance = 10;
+            if (config.OverlayAlpha < 0) config.OverlayAlpha = 0;
+            if (config.OverlayAlpha > 255) config.OverlayAlpha = 255;
+            if (config.DesktopIconSize != 0 && (config.DesktopIconSize < 16 || config.DesktopIconSize > 256))
+            {
+                config.DesktopIconSize = 0;
+            }
+            if (config.BackgroundArgb == 0 && config.TitleBarArgb == 0 && config.BorderArgb == 0)
+            {
+                ContainerTheme defTheme = ContainerTheme.Default;
+                config.BackgroundArgb = defTheme.BackgroundArgb;
+                config.TitleBarArgb = defTheme.TitleBarArgb;
+                config.BorderArgb = defTheme.BorderArgb;
+            }
+            if (config.CustomBackgroundArgb == 0 && config.CustomTitleBarArgb == 0 && config.CustomBorderArgb == 0)
+            {
+                config.CustomBackgroundArgb = config.BackgroundArgb;
+                config.CustomTitleBarArgb = config.TitleBarArgb;
+                config.CustomBorderArgb = config.BorderArgb;
+            }
+            if (!config.UseCustomTheme &&
+                ContainerTheme.FindMatchingPreset(config.BackgroundArgb, config.TitleBarArgb, config.BorderArgb) == null)
+            {
+                config.UseCustomTheme = true;
+                config.CustomBackgroundArgb = config.BackgroundArgb;
+                config.CustomTitleBarArgb = config.TitleBarArgb;
+                config.CustomBorderArgb = config.BorderArgb;
+            }
+            if (config.Containers == null) config.Containers = new List<ContainerModel>();
+            if (config.KnownIcons == null)
+            {
+                config.KnownIcons = new Dictionary<string, SavedPoint>(StringComparer.OrdinalIgnoreCase);
+            }
+            else
+            {
+                // Ensure case-insensitive dictionary after deserialization
+                Dictionary<string, SavedPoint> normalized = new Dictionary<string, SavedPoint>(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, SavedPoint> kvp in config.KnownIcons)
+                {
+                    if (!string.IsNullOrEmpty(kvp.Key) && kvp.Value != null)
+                    {
+                        normalized[kvp.Key] = kvp.Value;
+                    }
+                }
+                config.KnownIcons = normalized;
+            }
+
+            bool seenFallback = false;
+            HashSet<string> seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ContainerModel c in config.Containers)
+            {
+                if (string.IsNullOrEmpty(c.Id) || !seenIds.Add(c.Id))
+                {
+                    c.Id = Guid.NewGuid().ToString("N");
+                    seenIds.Add(c.Id);
+                }
+                if (string.IsNullOrEmpty(c.Title)) c.Title = "Container";
+                if (c.Width < 160) c.Width = 160;
+                if (c.Height < 110) c.Height = 110;
+                if (c.Icons == null) c.Icons = new List<string>();
+                if (c.IsFallback)
+                {
+                    if (seenFallback) c.IsFallback = false;
+                    else seenFallback = true;
+                }
+            }
+        }
+
+        public static AppConfig CreateDefaultConfig()
+        {
+            Rectangle workArea;
+            try
+            {
+                workArea = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1280, 720);
+            }
+            catch
+            {
+                workArea = new Rectangle(0, 0, 1280, 720);
+            }
+
+            int margin = 32;
+            int w = Math.Min(360, Math.Max(240, workArea.Width / 4));
+            int h = Math.Min(320, Math.Max(220, workArea.Height / 3));
+
+            AppConfig config = new AppConfig();
+
+            ContainerModel main = new ContainerModel();
+            main.Title = "Programs & Shortcuts";
+            main.X = workArea.Left + margin;
+            main.Y = workArea.Top + margin;
+            main.Width = w;
+            main.Height = h;
+            main.IsFallback = false;
+            config.Containers.Add(main);
+
+            ContainerModel fallback = new ContainerModel();
+            fallback.Title = "Inbox (New Icons)";
+            fallback.X = Math.Max(workArea.Left + margin + w + 24, workArea.Right - w - margin);
+            fallback.Y = workArea.Top + margin;
+            fallback.Width = w;
+            fallback.Height = h;
+            fallback.IsFallback = true;
+            config.Containers.Add(fallback);
+
+            return config;
+        }
+
+        private static DataContractJsonSerializer CreateSerializer()
+        {
+            DataContractJsonSerializerSettings settings = new DataContractJsonSerializerSettings();
+            settings.UseSimpleDictionaryFormat = true;
+            return new DataContractJsonSerializer(typeof(AppConfig), settings);
+        }
+    }
+}
