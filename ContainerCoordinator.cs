@@ -1,0 +1,1609 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+
+namespace DesktopContainer
+{
+    public sealed class ContainerCoordinator : ApplicationContext
+    {
+        private readonly string _configPath;
+        private AppConfig _config;
+        private readonly DesktopManager _desktop = new DesktopManager();
+        private readonly WallpaperProvider _wallpaper = new WallpaperProvider();
+        private readonly IconSyncTracker _syncTracker = new IconSyncTracker();
+        private readonly List<ContainerForm> _forms = new List<ContainerForm>();
+        private readonly List<ContainerVeilForm> _veils = new List<ContainerVeilForm>();
+        private readonly HashSet<IntPtr> _containerHandles = new HashSet<IntPtr>();
+
+        private readonly Dictionary<string, int> _cachedKeyToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private IconMetrics _lastMetrics;
+        private int _baselineDesktopIconSize = 48;
+        private bool _capturedBaselineIconSize;
+
+        private readonly EnvironmentMessageWindow _msgWindow;
+        private readonly PopupMenuOwnerForm _menuOwnerForm;
+        private readonly Timer _hoverTimer;
+        private readonly Timer _syncTimer;
+        private readonly Timer _postDropTimer;
+        private readonly NotifyIcon _trayIcon;
+        private readonly Icon _trayIconBitmap;
+
+        // Active container drag/resize state
+        private bool _isDragging;
+        private int _dragContainerIndex = -1;
+        private HitZone _dragZone = HitZone.None;
+        private Point _dragStartMouse;
+        private Rectangle _dragStartBounds;
+        private int _lastDragIconSyncTick;
+        private bool _wasLeftMouseDown;
+        private MouseButtons _prevMouseButtons;
+
+        private int _wallpaperPollCounter;
+        private bool _notifiedOffscreenFallback;
+        private bool _isContextMenuOpen;
+        private ContextMenuStrip _activeContextMenu;
+        private int _activeMenuContainerIdx = -1;
+        private int _dismissedContainerIdxOnMouseDown = -1;
+        private SettingsDialog _activeSettingsDialog;
+        private AboutDialog _activeAboutDialog;
+        private bool _disposed;
+
+        internal ContextMenuStrip TrayContextMenu
+        {
+            get { return _trayIcon != null ? _trayIcon.ContextMenuStrip : null; }
+        }
+
+        private sealed class PopupMenuOwnerForm : Form
+        {
+            public PopupMenuOwnerForm()
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                Bounds = new Rectangle(-32000, -32000, 1, 1);
+                Opacity = 0.0;
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= Win32.WS_EX_TOOLWINDOW;
+                    return cp;
+                }
+            }
+        }
+
+        private sealed class EnvironmentMessageWindow : NativeWindow
+        {
+            private readonly ContainerCoordinator _owner;
+
+            public EnvironmentMessageWindow(ContainerCoordinator owner)
+            {
+                _owner = owner;
+                CreateParams cp = new CreateParams();
+                cp.Caption = "DesktopContainerEnvMsg";
+                CreateHandle(cp);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == Win32.WM_SETTINGCHANGE || m.Msg == Win32.WM_DISPLAYCHANGE)
+                {
+                    _owner.OnDesktopEnvironmentChanged(m.Msg == Win32.WM_DISPLAYCHANGE);
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        public ContainerCoordinator(string configPath)
+        {
+            _configPath = string.IsNullOrEmpty(configPath) ? ConfigStore.GetDefaultConfigPath() : configPath;
+            _config = ConfigStore.Load(_configPath);
+
+            _msgWindow = new EnvironmentMessageWindow(this);
+            _menuOwnerForm = new PopupMenuOwnerForm();
+            _menuOwnerForm.CreateControl();
+
+            _trayIconBitmap = TrayIconFactory.CreateTrayIcon();
+            _trayIcon = new NotifyIcon();
+            _trayIcon.Icon = _trayIconBitmap;
+            _trayIcon.Text = "Desktop Container (Portable)";
+            _trayIcon.ContextMenuStrip = BuildTrayMenu();
+            _trayIcon.MouseUp += OnTrayMouseUp;
+            _trayIcon.Visible = true;
+
+            InitializeDesktopAndContainers();
+
+            _hoverTimer = new Timer();
+            _hoverTimer.Interval = 30;
+            _hoverTimer.Tick += OnHoverTimerTick;
+            _hoverTimer.Start();
+
+            _syncTimer = new Timer();
+            _syncTimer.Interval = 350;
+            _syncTimer.Tick += OnSyncTimerTick;
+            _syncTimer.Start();
+
+            _postDropTimer = new Timer();
+            _postDropTimer.Interval = 140;
+            _postDropTimer.Tick += OnPostDropTimerTick;
+        }
+
+        private void InitializeDesktopAndContainers()
+        {
+            _wallpaper.RefreshIfChanged();
+            _desktop.RefreshHandles();
+
+            List<DesktopIconState> initialIcons = null;
+            if (_desktop.IsAvailable)
+            {
+                int liveSize;
+                if (!_capturedBaselineIconSize && _desktop.TryGetDesktopIconSize(out liveSize))
+                {
+                    _baselineDesktopIconSize = liveSize;
+                    _capturedBaselineIconSize = true;
+                }
+                if (_config.DesktopIconSize > 0)
+                {
+                    _desktop.SetDesktopIconSize(_config.DesktopIconSize, _config.AutoDisableSnapToGrid);
+                }
+                _desktop.EnsureDesktopArrangementMode(_config.AutoDisableSnapToGrid);
+                initialIcons = _desktop.ReadDesktopIcons();
+                UpdateCachedIconIndices(initialIcons);
+                _lastMetrics = _desktop.MeasureIconMetrics(initialIcons);
+
+                if (_config.KnownIcons.Count == 0 && initialIcons.Count > 0)
+                {
+                    IconSyncTracker.SeedBaseline(_config, initialIcons);
+                    ConfigStore.Save(_configPath, _config);
+                }
+            }
+            else
+            {
+                _lastMetrics = _desktop.MeasureIconMetrics(null);
+            }
+
+            if (ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
+            {
+                ConfigStore.Save(_configPath, _config);
+            }
+
+            RebuildContainerForms();
+
+            if (_desktop.IsAvailable)
+            {
+                RunSync(true);
+                UpdateAllFormVisuals();
+            }
+        }
+
+        private void RebuildContainerForms()
+        {
+            for (int i = 0; i < _veils.Count; i++)
+            {
+                if (_veils[i].IsHandleCreated)
+                {
+                    Win32.SetParent(_veils[i].Handle, IntPtr.Zero);
+                }
+                _veils[i].Close();
+                _veils[i].Dispose();
+            }
+            _veils.Clear();
+
+            for (int i = 0; i < _forms.Count; i++)
+            {
+                if (_forms[i].IsHandleCreated)
+                {
+                    Win32.SetParent(_forms[i].Handle, IntPtr.Zero);
+                }
+                _forms[i].Close();
+                _forms[i].Dispose();
+            }
+            _forms.Clear();
+            _containerHandles.Clear();
+
+            ContainerTheme activeTheme = _config.GetTheme();
+            for (int i = 0; i < _config.Containers.Count; i++)
+            {
+                ContainerModel c = _config.Containers[i];
+                ContainerForm f = new ContainerForm(c);
+                f.LockLayout = _config.LockLayout;
+                f.SetWallpaperProvider(_wallpaper);
+                f.SetTheme(activeTheme);
+                f.SetEffectiveOverlayAlpha((byte)_config.OverlayAlpha);
+                f.SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                WireFormEvents(f);
+                f.CreateControl();
+                f.AttachToDesktop(_desktop);
+                f.UpdateVisual(_desktop);
+                _forms.Add(f);
+                _containerHandles.Add(f.Handle);
+
+                ContainerVeilForm v = new ContainerVeilForm(c);
+                v.SetWallpaperProvider(_wallpaper);
+                v.SetTheme(activeTheme);
+                v.SetOverlayAlpha((byte)_config.OverlayAlpha);
+                v.SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                ContainerForm pairedForm = f;
+                v.EffectiveAlphaChanged = delegate(byte veilAlpha)
+                {
+                    pairedForm.SetEffectiveOverlayAlpha(veilAlpha);
+                };
+                v.CreateControl();
+                v.AttachToDesktop(_desktop);
+                v.UpdateVisual(_desktop);
+                f.SetEffectiveOverlayAlpha(v.EffectiveAlpha);
+                _veils.Add(v);
+                _containerHandles.Add(v.Handle);
+            }
+
+            RefreshVeilHoverAtCurrentCursor();
+            RestackAllContainers();
+        }
+
+        private void WireFormEvents(ContainerForm form)
+        {
+            form.MouseDownOccurred = delegate(ContainerForm sender)
+            {
+                _dismissedContainerIdxOnMouseDown = -1;
+                if (_activeContextMenu != null && _activeContextMenu.Visible)
+                {
+                    int openIdx = _activeMenuContainerIdx;
+                    if (TryDismissActiveMenuOnOutsideClick(Cursor.Position))
+                    {
+                        _dismissedContainerIdxOnMouseDown = openIdx;
+                    }
+                }
+            };
+            form.FallbackClicked = delegate(ContainerForm sender)
+            {
+                int idx = _forms.IndexOf(sender);
+                if (idx >= 0) ToggleFallback(idx);
+            };
+            form.MenuRequested = delegate(ContainerForm sender, Point screenPt)
+            {
+                int idx = _forms.IndexOf(sender);
+                int justDismissed = _dismissedContainerIdxOnMouseDown;
+                _dismissedContainerIdxOnMouseDown = -1;
+                if (idx >= 0 && idx != justDismissed)
+                {
+                    ShowContainerContextMenu(idx, screenPt);
+                }
+            };
+            form.RenameRequested = delegate(ContainerForm sender)
+            {
+                int idx = _forms.IndexOf(sender);
+                if (idx >= 0) RenameContainer(idx);
+            };
+            form.InteractionStarted = delegate(ContainerForm sender, HitZone zone, Point screenPt)
+            {
+                int idx = _forms.IndexOf(sender);
+                if (idx >= 0) HandleStartDrag(idx, zone, screenPt);
+            };
+            form.InteractionMoved = delegate(ContainerForm sender, Point screenPt)
+            {
+                HandleUpdateDrag(screenPt);
+            };
+            form.InteractionEnded = delegate(ContainerForm sender, Point screenPt)
+            {
+                HandleEndDrag(screenPt);
+            };
+            form.InteractionCancelled = delegate(ContainerForm sender)
+            {
+                HandleCancelDrag();
+            };
+            form.WheelScrolled = delegate(ContainerForm sender, int delta)
+            {
+                int idx = _forms.IndexOf(sender);
+                if (idx >= 0) HandleMouseWheelScroll(idx, delta);
+            };
+        }
+
+        private void RestackAllContainers()
+        {
+            List<IntPtr> frameHandles = new List<IntPtr>(_forms.Count);
+            for (int i = 0; i < _forms.Count; i++)
+            {
+                frameHandles.Add(_forms[i].Handle);
+            }
+
+            List<IntPtr> visibleVeilHandles = new List<IntPtr>(_veils.Count);
+            for (int i = 0; i < _veils.Count; i++)
+            {
+                if (_veils[i].IsEffectivelyVisible)
+                {
+                    visibleVeilHandles.Add(_veils[i].Handle);
+                }
+            }
+
+            _desktop.RestackDesktopLayers(frameHandles, visibleVeilHandles);
+        }
+
+        private void OnHoverTimerTick(object sender, EventArgs e)
+        {
+            if (_disposed) return;
+
+            MouseButtons nowButtons = Control.MouseButtons;
+            MouseButtons newlyPressed = nowButtons & ~_prevMouseButtons;
+            _prevMouseButtons = nowButtons;
+
+            if (newlyPressed != MouseButtons.None && _activeContextMenu != null && _activeContextMenu.Visible)
+            {
+                TryDismissActiveMenuOnOutsideClick(Cursor.Position);
+            }
+
+            bool leftDown = (nowButtons & MouseButtons.Left) != 0;
+            if (_wasLeftMouseDown && !leftDown && !_isDragging && !_isContextMenuOpen)
+            {
+                _postDropTimer.Stop();
+                _postDropTimer.Start();
+            }
+            _wasLeftMouseDown = leftDown;
+
+            if (!_isContextMenuOpen)
+            {
+                RefreshVeilHoverAtCurrentCursor();
+            }
+        }
+
+        public static bool IsPointInsideMenuTree(ToolStripDropDown menu, Point screenPt)
+        {
+            if (menu == null || !menu.Visible) return false;
+            Rectangle paddedBounds = Rectangle.Inflate(menu.Bounds, 2, 2);
+            if (paddedBounds.Contains(screenPt)) return true;
+
+            for (int i = 0; i < menu.Items.Count; i++)
+            {
+                ToolStripDropDownItem ddItem = menu.Items[i] as ToolStripDropDownItem;
+                if (ddItem != null && ddItem.HasDropDownItems && ddItem.DropDown != null && ddItem.DropDown.Visible)
+                {
+                    if (IsPointInsideMenuTree(ddItem.DropDown, screenPt))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        internal bool TryDismissActiveMenuOnOutsideClick(Point screenPt)
+        {
+            ContextMenuStrip active = _activeContextMenu;
+            if (active == null || !active.Visible) return false;
+            if (IsPointInsideMenuTree(active, screenPt)) return false;
+
+            active.Close(ToolStripDropDownCloseReason.AppClicked);
+            if (_activeContextMenu == active)
+            {
+                _activeContextMenu = null;
+                _activeMenuContainerIdx = -1;
+                _isContextMenuOpen = false;
+            }
+            return true;
+        }
+
+        private void RefreshVeilHoverAtCurrentCursor()
+        {
+            Point pt = Cursor.Position;
+            UpdateVeilHoverState(pt);
+        }
+
+        private void UpdateVeilHoverState(Point pt)
+        {
+            Win32.POINT wpt = new Win32.POINT(pt.X, pt.Y);
+            IntPtr hwnd = Win32.WindowFromPoint(wpt);
+            bool onDesktop = _desktop.IsDesktopWindow(hwnd, _containerHandles);
+
+            for (int i = 0; i < _veils.Count && i < _config.Containers.Count; i++)
+            {
+                ContainerModel c = _config.Containers[i];
+                bool hide;
+                if (_isDragging && _dragContainerIndex == i)
+                {
+                    hide = _config.HideVeilOnHover;
+                }
+                else
+                {
+                    hide = _config.HideVeilOnHover && onDesktop && c.Bounds.Contains(pt);
+                }
+                _veils[i].SetHiddenByHover(hide, _desktop);
+            }
+        }
+
+        private void HandleStartDrag(int containerIdx, HitZone zone, Point pt)
+        {
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
+            ContainerModel c = _config.Containers[containerIdx];
+
+            if (zone == HitZone.ScrollBar)
+            {
+                _isDragging = true;
+                _dragContainerIndex = containerIdx;
+                _dragZone = HitZone.ScrollBar;
+                _dragStartMouse = pt;
+                _dragStartBounds = c.Bounds;
+                _lastDragIconSyncTick = Environment.TickCount;
+                ApplyScrollFromPoint(containerIdx, pt);
+                return;
+            }
+
+            if (_config.LockLayout) return;
+
+            _isDragging = true;
+            _dragContainerIndex = containerIdx;
+            _dragZone = zone;
+            _dragStartMouse = pt;
+            _dragStartBounds = c.Bounds;
+            _lastDragIconSyncTick = Environment.TickCount;
+
+            if (containerIdx < _forms.Count)
+            {
+                _forms[containerIdx].SetDragging(true, _desktop);
+            }
+            RefreshVeilHoverAtCurrentCursor();
+        }
+
+        private void HandleUpdateDrag(Point pt)
+        {
+            if (!_isDragging || _dragContainerIndex < 0 || _dragContainerIndex >= _config.Containers.Count) return;
+
+            if (_dragZone == HitZone.ScrollBar)
+            {
+                ApplyScrollFromPoint(_dragContainerIndex, pt);
+                return;
+            }
+
+            int dx = pt.X - _dragStartMouse.X;
+            int dy = pt.Y - _dragStartMouse.Y;
+            ContainerModel c = _config.Containers[_dragContainerIndex];
+            Rectangle oldBounds = c.Bounds;
+            List<Rectangle> desktopAreas = ContainerLayout.GetDesktopAreasSafe();
+            Rectangle resolved;
+
+            if (_dragZone == HitZone.TitleBar)
+            {
+                Rectangle rawDesired = new Rectangle(_dragStartBounds.X + dx, _dragStartBounds.Y + dy, _dragStartBounds.Width, _dragStartBounds.Height);
+                resolved = ContainerLayout.ResolveMoveBounds(
+                    oldBounds,
+                    rawDesired,
+                    _config.Containers,
+                    c.Id,
+                    desktopAreas,
+                    _config.SnapContainers,
+                    _config.SnapDistance);
+            }
+            else
+            {
+                resolved = ContainerLayout.ResolveResizeBounds(
+                    oldBounds,
+                    _dragStartBounds,
+                    _dragZone,
+                    dx,
+                    dy,
+                    c,
+                    _config.Containers,
+                    _lastMetrics,
+                    _config.IconPadding,
+                    _config.AutoExpandContainers,
+                    desktopAreas,
+                    _config.SnapContainers,
+                    _config.SnapDistance);
+            }
+
+            if (resolved == oldBounds) return;
+
+            c.X = resolved.X;
+            c.Y = resolved.Y;
+            c.Width = resolved.Width;
+            c.Height = resolved.Height;
+
+            if (_dragContainerIndex < _forms.Count)
+            {
+                _forms[_dragContainerIndex].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                _forms[_dragContainerIndex].UpdateVisual(_desktop);
+            }
+            if (_dragContainerIndex < _veils.Count)
+            {
+                _veils[_dragContainerIndex].SetOverlayAlpha((byte)_config.OverlayAlpha);
+                _veils[_dragContainerIndex].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                _veils[_dragContainerIndex].UpdateVisual(_desktop);
+            }
+
+            int now = Environment.TickCount;
+            if (unchecked(now - _lastDragIconSyncTick) >= 25)
+            {
+                _lastDragIconSyncTick = now;
+                RepositionContainerIconsFast(c);
+            }
+        }
+
+        private void HandleEndDrag(Point pt)
+        {
+            if (!_isDragging) return;
+            HandleUpdateDrag(pt);
+
+            int idx = _dragContainerIndex;
+            _isDragging = false;
+            _dragContainerIndex = -1;
+            _dragZone = HitZone.None;
+
+            if (idx >= 0 && idx < _forms.Count)
+            {
+                _forms[idx].SetDragging(false, _desktop);
+                if (idx < _veils.Count) _veils[idx].UpdateVisual(_desktop);
+                RefreshVeilHoverAtCurrentCursor();
+                RestackAllContainers();
+                RepositionContainerIconsOnly(_config.Containers[idx]);
+                ConfigStore.Save(_configPath, _config);
+                RefreshCachedIcons();
+            }
+        }
+
+        private void HandleCancelDrag()
+        {
+            if (!_isDragging) return;
+            int idx = _dragContainerIndex;
+            _isDragging = false;
+            _dragContainerIndex = -1;
+            _dragZone = HitZone.None;
+
+            if (idx >= 0 && idx < _config.Containers.Count)
+            {
+                ContainerModel c = _config.Containers[idx];
+                c.X = _dragStartBounds.X;
+                c.Y = _dragStartBounds.Y;
+                c.Width = _dragStartBounds.Width;
+                c.Height = _dragStartBounds.Height;
+                if (idx < _forms.Count)
+                {
+                    _forms[idx].SetDragging(false, _desktop);
+                    _forms[idx].UpdateVisual(_desktop);
+                }
+                if (idx < _veils.Count)
+                {
+                    _veils[idx].UpdateVisual(_desktop);
+                }
+                RefreshVeilHoverAtCurrentCursor();
+                RepositionContainerIconsOnly(c);
+            }
+        }
+
+        private void HandleMouseWheelScroll(int containerIdx, int delta)
+        {
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
+            ContainerModel c = _config.Containers[containerIdx];
+            ContainerGridInfo grid = ContainerLayout.ComputeContainerGridInfo(c, _lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+            if (!grid.HasOverflow) return;
+
+            int step = delta > 0 ? -1 : 1;
+            int targetRow = Math.Max(0, Math.Min(grid.MaxScrollRow, grid.ClampedScrollRow + step));
+            if (targetRow == c.ScrollRow) return;
+
+            c.ScrollRow = targetRow;
+            if (containerIdx < _forms.Count)
+            {
+                _forms[containerIdx].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                _forms[containerIdx].UpdateVisual(_desktop);
+            }
+            if (containerIdx < _veils.Count)
+            {
+                _veils[containerIdx].SetOverlayAlpha((byte)_config.OverlayAlpha);
+                _veils[containerIdx].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                _veils[containerIdx].UpdateVisual(_desktop);
+            }
+            RepositionContainerIconsOnly(c);
+            RefreshCachedIcons();
+            ConfigStore.Save(_configPath, _config);
+        }
+
+        private void ApplyScrollFromPoint(int containerIdx, Point pt)
+        {
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
+            ContainerModel c = _config.Containers[containerIdx];
+            ContainerGridInfo grid = ContainerLayout.ComputeContainerGridInfo(c, _lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+            if (!grid.HasOverflow || grid.MaxScrollRow <= 0) return;
+
+            Rectangle track = ContainerLayout.GetScrollBarTrackRect(c);
+            float ratio = (float)(pt.Y - track.Top) / Math.Max(1, track.Height);
+            if (ratio < 0f) ratio = 0f;
+            if (ratio > 1f) ratio = 1f;
+            int targetRow = (int)Math.Round(ratio * grid.MaxScrollRow);
+
+            if (targetRow != c.ScrollRow)
+            {
+                c.ScrollRow = targetRow;
+                if (containerIdx < _forms.Count)
+                {
+                    _forms[containerIdx].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                    _forms[containerIdx].UpdateVisual(_desktop);
+                }
+                if (containerIdx < _veils.Count)
+                {
+                    _veils[containerIdx].SetOverlayAlpha((byte)_config.OverlayAlpha);
+                    _veils[containerIdx].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                    _veils[containerIdx].UpdateVisual(_desktop);
+                }
+                int now = Environment.TickCount;
+                if (unchecked(now - _lastDragIconSyncTick) >= 25)
+                {
+                    _lastDragIconSyncTick = now;
+                    RepositionContainerIconsFast(c);
+                }
+            }
+        }
+
+        private void ToggleFallback(int containerIdx)
+        {
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
+            ContainerModel c = _config.Containers[containerIdx];
+
+            bool enable = !c.IsFallback;
+            ContainerLayout.SetFallbackContainer(_config.Containers, c.Id, enable);
+            UpdateAllFormVisuals();
+            ConfigStore.Save(_configPath, _config);
+            if (enable)
+            {
+                _trayIcon.ShowBalloonTip(2000, "Fallback Container Set",
+                    string.Format("New desktop icons will automatically go into \"{0}\".", c.Title), ToolTipIcon.Info);
+            }
+        }
+
+        private bool ApplyIconPositionChecked(int index, int screenX, int screenY)
+        {
+            bool rejected;
+            _desktop.SetIconPosition(index, screenX, screenY, out rejected);
+            if (rejected && !_config.AutoExpandContainers)
+            {
+                _config.AutoExpandContainers = true;
+                ConfigStore.Save(_configPath, _config);
+                if (!_notifiedOffscreenFallback)
+                {
+                    _notifiedOffscreenFallback = true;
+                    _trayIcon.ShowBalloonTip(3000, "Switched to Auto-Expand Mode",
+                        "Windows Explorer blocked off-screen icon coordinates, so containers switched to Auto-Expand.", ToolTipIcon.Info);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private void RepositionContainerIconsFast(ContainerModel c)
+        {
+            if (!_desktop.IsAvailable || c == null || c.Icons.Count == 0) return;
+            _desktop.EnsureArrangementFlagsIfNeeded(_config.AutoDisableSnapToGrid);
+
+            Dictionary<string, Point> slots = ContainerLayout.ComputeContainerIconSlots(
+                c, _lastMetrics, _config.IconPadding, _config.AutoExpandContainers, _config.Containers, ContainerLayout.GetDesktopAreasSafe());
+            bool switchedMode = false;
+            foreach (KeyValuePair<string, Point> kvp in slots)
+            {
+                int idx;
+                if (_cachedKeyToIndex.TryGetValue(kvp.Key, out idx))
+                {
+                    if (ApplyIconPositionChecked(idx, kvp.Value.X, kvp.Value.Y))
+                    {
+                        switchedMode = true;
+                        break;
+                    }
+                    _config.KnownIcons[kvp.Key] = new SavedPoint(kvp.Value.X, kvp.Value.Y);
+                }
+            }
+            if (switchedMode)
+            {
+                RunSync(true);
+                UpdateAllFormVisuals();
+            }
+        }
+
+        private void RepositionContainerIconsOnly(ContainerModel c)
+        {
+            if (!_desktop.IsAvailable || c == null || c.Icons.Count == 0) return;
+            _desktop.EnsureArrangementFlagsIfNeeded(_config.AutoDisableSnapToGrid);
+
+            List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+            UpdateCachedIconIndices(icons);
+            _lastMetrics = _desktop.MeasureIconMetrics(icons);
+
+            Dictionary<string, DesktopIconState> byKey = new Dictionary<string, DesktopIconState>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < icons.Count; i++)
+            {
+                byKey[icons[i].Key] = icons[i];
+            }
+
+            Dictionary<string, Point> slots = ContainerLayout.ComputeContainerIconSlots(
+                c, _lastMetrics, _config.IconPadding, _config.AutoExpandContainers, _config.Containers, ContainerLayout.GetDesktopAreasSafe());
+            bool switchedMode = false;
+            foreach (KeyValuePair<string, Point> kvp in slots)
+            {
+                DesktopIconState icon;
+                if (byKey.TryGetValue(kvp.Key, out icon))
+                {
+                    if (ApplyIconPositionChecked(icon.Index, kvp.Value.X, kvp.Value.Y))
+                    {
+                        switchedMode = true;
+                        break;
+                    }
+                    _config.KnownIcons[kvp.Key] = new SavedPoint(kvp.Value.X, kvp.Value.Y);
+                }
+            }
+            if (switchedMode)
+            {
+                RunSync(true);
+                UpdateAllFormVisuals();
+            }
+        }
+
+        private void OnSyncTimerTick(object sender, EventArgs e)
+        {
+            if (_isDragging || _isContextMenuOpen) return;
+
+            if ((Control.MouseButtons & MouseButtons.Left) != 0)
+            {
+                return;
+            }
+
+            if (!_desktop.IsAvailable)
+            {
+                if (_desktop.RefreshHandles())
+                {
+                    int liveSize;
+                    if (!_capturedBaselineIconSize && _desktop.TryGetDesktopIconSize(out liveSize))
+                    {
+                        _baselineDesktopIconSize = liveSize;
+                        _capturedBaselineIconSize = true;
+                    }
+                    if (_config.DesktopIconSize > 0)
+                    {
+                        _desktop.SetDesktopIconSize(_config.DesktopIconSize, _config.AutoDisableSnapToGrid);
+                    }
+                    _desktop.EnsureDesktopArrangementMode(_config.AutoDisableSnapToGrid);
+                    if (ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
+                    {
+                        ConfigStore.Save(_configPath, _config);
+                    }
+                    RebuildContainerForms();
+                    RunSync(true);
+                }
+                return;
+            }
+
+            _wallpaperPollCounter++;
+            if (_wallpaperPollCounter >= 20)
+            {
+                _wallpaperPollCounter = 0;
+                if (_wallpaper.RefreshIfChanged())
+                {
+                    UpdateAllFormVisuals();
+                }
+            }
+
+            List<IntPtr> frameHandles = new List<IntPtr>(_forms.Count);
+            for (int i = 0; i < _forms.Count; i++) frameHandles.Add(_forms[i].Handle);
+
+            List<IntPtr> visibleVeilHandles = new List<IntPtr>(_veils.Count);
+            for (int i = 0; i < _veils.Count; i++)
+            {
+                if (_veils[i].IsEffectivelyVisible)
+                {
+                    visibleVeilHandles.Add(_veils[i].Handle);
+                }
+            }
+
+            if (!_desktop.IsZOrderHealthy(frameHandles, visibleVeilHandles))
+            {
+                for (int i = 0; i < _forms.Count; i++)
+                {
+                    _forms[i].AttachToDesktop(_desktop);
+                }
+                for (int i = 0; i < _veils.Count; i++)
+                {
+                    _veils[i].AttachToDesktop(_desktop);
+                }
+                RestackAllContainers();
+            }
+
+            RunSync(false);
+        }
+
+        private void OnPostDropTimerTick(object sender, EventArgs e)
+        {
+            _postDropTimer.Stop();
+            if (!_isDragging && !_isContextMenuOpen && _desktop.IsAvailable)
+            {
+                if ((Control.MouseButtons & MouseButtons.Left) == 0)
+                {
+                    RunSync(false);
+                }
+            }
+        }
+
+        private void RunSync(bool forceRepositionAll)
+        {
+            if (!_desktop.IsAvailable) return;
+
+            List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+            UpdateCachedIconIndices(icons);
+            _lastMetrics = _desktop.MeasureIconMetrics(icons);
+
+            Dictionary<string, int> oldCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _config.Containers.Count; i++)
+            {
+                oldCounts[_config.Containers[i].Id] = _config.Containers[i].Icons.Count;
+            }
+
+            SyncPlan plan = _syncTracker.Reconcile(_config, icons, _lastMetrics, forceRepositionAll);
+
+            if (plan.IconMoves.Count > 0)
+            {
+                _desktop.EnsureArrangementFlagsIfNeeded(_config.AutoDisableSnapToGrid);
+                bool switchedMode = false;
+                foreach (KeyValuePair<int, Point> move in plan.IconMoves)
+                {
+                    if (ApplyIconPositionChecked(move.Key, move.Value.X, move.Value.Y))
+                    {
+                        switchedMode = true;
+                        break;
+                    }
+                }
+                if (switchedMode)
+                {
+                    RunSync(true);
+                    UpdateAllFormVisuals();
+                    return;
+                }
+                RefreshCachedIcons();
+            }
+
+            ContainerTheme activeTheme = _config.GetTheme();
+            for (int i = 0; i < _config.Containers.Count; i++)
+            {
+                ContainerModel c = _config.Containers[i];
+                int prevCount;
+                oldCounts.TryGetValue(c.Id, out prevCount);
+                bool changed = (c.Icons.Count != prevCount || plan.AffectedContainers.Contains(c.Id));
+                if (i < _forms.Count)
+                {
+                    _forms[i].LockLayout = _config.LockLayout;
+                    _forms[i].SetTheme(activeTheme);
+                    _forms[i].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                    if (changed) _forms[i].UpdateVisual(_desktop);
+                }
+                if (i < _veils.Count)
+                {
+                    _veils[i].SetTheme(activeTheme);
+                    _veils[i].SetOverlayAlpha((byte)_config.OverlayAlpha);
+                    _veils[i].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                    if (changed) _veils[i].UpdateVisual(_desktop);
+                }
+            }
+
+            if (plan.ConfigChanged)
+            {
+                ConfigStore.Save(_configPath, _config);
+            }
+        }
+
+        private void RefreshCachedIcons()
+        {
+            if (!_desktop.IsAvailable) return;
+            List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+            UpdateCachedIconIndices(icons);
+        }
+
+        private void UpdateCachedIconIndices(IList<DesktopIconState> icons)
+        {
+            _cachedKeyToIndex.Clear();
+            if (icons == null) return;
+            for (int i = 0; i < icons.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(icons[i].Key))
+                {
+                    _cachedKeyToIndex[icons[i].Key] = icons[i].Index;
+                }
+            }
+        }
+
+        private void OnDesktopEnvironmentChanged(bool isDisplayChange)
+        {
+            if (_disposed) return;
+
+            bool wpChanged = _wallpaper.RefreshIfChanged();
+            if (isDisplayChange)
+            {
+                if (ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
+                {
+                    ConfigStore.Save(_configPath, _config);
+                }
+                UpdateAllFormVisuals();
+                RunSync(true);
+            }
+            else if (wpChanged)
+            {
+                UpdateAllFormVisuals();
+            }
+        }
+
+        private void UpdateAllFormVisuals()
+        {
+            ContainerTheme activeTheme = _config.GetTheme();
+            for (int i = 0; i < _veils.Count; i++)
+            {
+                _veils[i].SetTheme(activeTheme);
+                _veils[i].SetOverlayAlpha((byte)_config.OverlayAlpha);
+                _veils[i].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                _veils[i].UpdateVisual(_desktop);
+            }
+            for (int i = 0; i < _forms.Count; i++)
+            {
+                _forms[i].LockLayout = _config.LockLayout;
+                _forms[i].SetTheme(activeTheme);
+                if (i < _veils.Count)
+                {
+                    _forms[i].SetEffectiveOverlayAlpha(_veils[i].EffectiveAlpha);
+                }
+                else
+                {
+                    _forms[i].SetEffectiveOverlayAlpha((byte)_config.OverlayAlpha);
+                }
+                _forms[i].SetLayoutParams(_lastMetrics, _config.IconPadding, _config.AutoExpandContainers);
+                _forms[i].UpdateVisual(_desktop);
+            }
+            RefreshVeilHoverAtCurrentCursor();
+            RestackAllContainers();
+        }
+
+        internal ContextMenuStrip BuildContainerContextMenu(int containerIdx)
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count)
+            {
+                Win11MenuStyler.Apply(menu);
+                return menu;
+            }
+            ContainerModel c = _config.Containers[containerIdx];
+
+            ToolStripMenuItem renameItem = new ToolStripMenuItem("Rename Container...");
+            renameItem.Click += delegate { RenameContainer(containerIdx); };
+            menu.Items.Add(renameItem);
+
+            ToolStripMenuItem fallbackItem = new ToolStripMenuItem("Mark as Fallback Container");
+            fallbackItem.Checked = c.IsFallback;
+            fallbackItem.Click += delegate
+            {
+                ContainerLayout.SetFallbackContainer(_config.Containers, c.Id, !c.IsFallback);
+                UpdateAllFormVisuals();
+                ConfigStore.Save(_configPath, _config);
+            };
+            menu.Items.Add(fallbackItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem newItem = new ToolStripMenuItem("New Container Container...");
+            newItem.Click += delegate { CreateNewContainerPrompt(); };
+            menu.Items.Add(newItem);
+
+            ToolStripMenuItem drawItem = new ToolStripMenuItem("Draw New Container on Desktop...");
+            drawItem.Click += delegate { StartDrawNewContainer(); };
+            menu.Items.Add(drawItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem deleteItem = new ToolStripMenuItem("Delete Container (Keep Icons)");
+            deleteItem.Click += delegate { DeleteContainer(containerIdx); };
+            menu.Items.Add(deleteItem);
+
+            Win11MenuStyler.Apply(menu);
+            return menu;
+        }
+
+        private void ShowContainerContextMenu(int containerIdx, Point screenPt)
+        {
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
+
+            if (_activeContextMenu != null && _activeContextMenu.Visible)
+            {
+                _activeContextMenu.Close(ToolStripDropDownCloseReason.AppClicked);
+            }
+
+            _isContextMenuOpen = true;
+            try
+            {
+                ContextMenuStrip menu = BuildContainerContextMenu(containerIdx);
+                _activeContextMenu = menu;
+                _activeMenuContainerIdx = containerIdx;
+                menu.Closed += delegate
+                {
+                    if (_activeContextMenu == menu)
+                    {
+                        _activeContextMenu = null;
+                        _activeMenuContainerIdx = -1;
+                        _isContextMenuOpen = false;
+                    }
+                    if (_menuOwnerForm != null && _menuOwnerForm.IsHandleCreated)
+                    {
+                        Win32.PostMessage(_menuOwnerForm.Handle, Win32.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+                    }
+                };
+
+                if (!_menuOwnerForm.Visible)
+                {
+                    _menuOwnerForm.Show();
+                }
+                Win32.SetForegroundWindow(_menuOwnerForm.Handle);
+                menu.Show(screenPt);
+            }
+            catch
+            {
+                _activeContextMenu = null;
+                _activeMenuContainerIdx = -1;
+                _isContextMenuOpen = false;
+            }
+        }
+
+        private ContextMenuStrip BuildTrayMenu()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+            PopulateTrayMenuItems(menu);
+
+            menu.Opening += delegate(object sender, CancelEventArgs e)
+            {
+                if (_activeContextMenu != null && _activeContextMenu != menu && _activeContextMenu.Visible)
+                {
+                    _activeContextMenu.Close(ToolStripDropDownCloseReason.AppClicked);
+                }
+                PopulateTrayMenuItems(menu);
+                e.Cancel = false;
+                _activeContextMenu = menu;
+                _activeMenuContainerIdx = -1;
+                _isContextMenuOpen = true;
+            };
+
+            menu.Closed += delegate
+            {
+                if (_activeContextMenu == menu)
+                {
+                    _activeContextMenu = null;
+                    _activeMenuContainerIdx = -1;
+                    _isContextMenuOpen = false;
+                }
+            };
+
+            return menu;
+        }
+
+        internal void PopulateTrayMenuItems(ContextMenuStrip menu)
+        {
+            menu.Items.Clear();
+
+            ToolStripMenuItem newItem = new ToolStripMenuItem("New Container Container...");
+            newItem.Click += delegate { CreateNewContainerPrompt(); };
+            menu.Items.Add(newItem);
+
+            ToolStripMenuItem drawItem = new ToolStripMenuItem("Draw New Container on Desktop...");
+            drawItem.Click += delegate { StartDrawNewContainer(); };
+            menu.Items.Add(drawItem);
+
+            ToolStripMenuItem listMenu = new ToolStripMenuItem("Containers");
+            if (_config.Containers.Count == 0)
+            {
+                ToolStripMenuItem empty = new ToolStripMenuItem("(None)");
+                empty.Enabled = false;
+                listMenu.DropDownItems.Add(empty);
+            }
+            else
+            {
+                for (int i = 0; i < _config.Containers.Count; i++)
+                {
+                    int idx = i;
+                    ContainerModel c = _config.Containers[i];
+                    string label = c.IsFallback ? string.Format("★ {0} [Fallback] ({1})", c.Title, c.Icons.Count) : string.Format("{0} ({1})", c.Title, c.Icons.Count);
+                    ToolStripMenuItem sub = new ToolStripMenuItem(label);
+
+                    ToolStripMenuItem rItem = new ToolStripMenuItem("Rename...");
+                    rItem.Click += delegate { RenameContainer(idx); };
+                    sub.DropDownItems.Add(rItem);
+
+                    ToolStripMenuItem fItem = new ToolStripMenuItem("Mark as Fallback");
+                    fItem.Checked = c.IsFallback;
+                    fItem.Click += delegate
+                    {
+                        ContainerLayout.SetFallbackContainer(_config.Containers, c.Id, !c.IsFallback);
+                        UpdateAllFormVisuals();
+                        ConfigStore.Save(_configPath, _config);
+                    };
+                    sub.DropDownItems.Add(fItem);
+
+                    ToolStripMenuItem dItem = new ToolStripMenuItem("Delete (Keep Icons)");
+                    dItem.Click += delegate { DeleteContainer(idx); };
+                    sub.DropDownItems.Add(dItem);
+
+                    listMenu.DropDownItems.Add(sub);
+                }
+            }
+            menu.Items.Add(listMenu);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem collectItem = new ToolStripMenuItem("Collect Loose Icons to Fallback");
+            collectItem.Enabled = ContainerLayout.FindFallbackContainer(_config.Containers) != null;
+            collectItem.Click += delegate
+            {
+                if (_desktop.IsAvailable)
+                {
+                    List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+                    IconSyncTracker.CollectUnassignedToFallback(_config, icons);
+                    RunSync(true);
+                    ConfigStore.Save(_configPath, _config);
+                    UpdateAllFormVisuals();
+                }
+            };
+            menu.Items.Add(collectItem);
+
+            ToolStripMenuItem restoreItem = new ToolStripMenuItem("Re-apply Saved Icon Positions");
+            restoreItem.Click += delegate { RunSync(true); };
+            menu.Items.Add(restoreItem);
+
+            ToolStripMenuItem unparkItem = new ToolStripMenuItem("Un-hide All Parked Icons to Desktop");
+            unparkItem.Click += delegate { UnparkAllIconsToDesktop(); };
+            menu.Items.Add(unparkItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem settingsItem = new ToolStripMenuItem("Settings");
+            settingsItem.Click += delegate { ShowSettingsDialog(); };
+            menu.Items.Add(settingsItem);
+
+            ToolStripMenuItem openFolderItem = new ToolStripMenuItem("Open Portable Data Folder");
+            openFolderItem.Click += delegate
+            {
+                string dir = Path.GetDirectoryName(_configPath);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                {
+                    Process.Start("explorer.exe", dir);
+                }
+            };
+            menu.Items.Add(openFolderItem);
+
+            ToolStripMenuItem aboutItem = new ToolStripMenuItem("About");
+            aboutItem.Click += delegate { ShowAboutDialog(); };
+            menu.Items.Add(aboutItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit Desktop Container");
+            exitItem.Click += delegate { ExitThread(); };
+            menu.Items.Add(exitItem);
+
+            Win11MenuStyler.Apply(menu);
+        }
+
+        private void OnTrayMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && _trayIcon.ContextMenuStrip != null)
+            {
+                try
+                {
+                    typeof(NotifyIcon).InvokeMember("ShowContextMenu",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.InvokeMethod,
+                        null, _trayIcon, null);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void CreateNewContainerPrompt()
+        {
+            Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1280, 720);
+            int offset = (_config.Containers.Count % 6) * 28;
+            Rectangle bounds = new Rectangle(wa.Left + 80 + offset, wa.Top + 80 + offset, 320, 240);
+            CreateContainerWithDialog(bounds, "New Container", false);
+        }
+
+        private void StartDrawNewContainer()
+        {
+            using (DrawContainerOverlayForm overlay = new DrawContainerOverlayForm())
+            {
+                if (overlay.ShowDialog() == DialogResult.OK && overlay.HasResult)
+                {
+                    CreateContainerWithDialog(overlay.DrawnBounds, "New Container", false);
+                }
+            }
+        }
+
+        private void ShowAboutDialog()
+        {
+            if (_activeAboutDialog != null && !_activeAboutDialog.IsDisposed)
+            {
+                _activeAboutDialog.Activate();
+                Win32.SetForegroundWindow(_activeAboutDialog.Handle);
+                return;
+            }
+
+            using (AboutDialog dlg = new AboutDialog())
+            {
+                _activeAboutDialog = dlg;
+                try
+                {
+                    dlg.ShowDialog();
+                }
+                finally
+                {
+                    _activeAboutDialog = null;
+                }
+            }
+        }
+
+        private void ShowSettingsDialog()
+        {
+            if (_activeAboutDialog != null && !_activeAboutDialog.IsDisposed)
+            {
+                try { _activeAboutDialog.Close(); } catch { }
+                _activeAboutDialog = null;
+            }
+            if (_activeSettingsDialog != null && !_activeSettingsDialog.IsDisposed)
+            {
+                _activeSettingsDialog.Activate();
+                Win32.SetForegroundWindow(_activeSettingsDialog.Handle);
+                return;
+            }
+
+            // Snapshot current global settings so Cancel reverts any live preview changes cleanly
+            int origBg = _config.BackgroundArgb;
+            int origTitle = _config.TitleBarArgb;
+            int origBorder = _config.BorderArgb;
+            bool origUseCustom = _config.UseCustomTheme;
+            int origCustomBg = _config.CustomBackgroundArgb;
+            int origCustomTitle = _config.CustomTitleBarArgb;
+            int origCustomBorder = _config.CustomBorderArgb;
+            int origIconSize = _config.DesktopIconSize;
+            int origLiveIconSize = _baselineDesktopIconSize;
+            int queriedLiveSize;
+            if (_desktop.IsAvailable && _desktop.TryGetDesktopIconSize(out queriedLiveSize))
+            {
+                origLiveIconSize = queriedLiveSize;
+            }
+            int origAlpha = _config.OverlayAlpha;
+            bool origHideHover = _config.HideVeilOnHover;
+            bool origSnap = _config.SnapContainers;
+            int origSnapDist = _config.SnapDistance;
+            bool origAutoExpand = _config.AutoExpandContainers;
+            bool origLock = _config.LockLayout;
+            bool origAutoDisableGrid = _config.AutoDisableSnapToGrid;
+
+            using (SettingsDialog dlg = new SettingsDialog(_config, origLiveIconSize))
+            {
+                _activeSettingsDialog = dlg;
+                try
+                {
+                    dlg.LivePreviewChanged = delegate
+                    {
+                        ApplyGlobalSettingsFromDialog(dlg, false, origLiveIconSize);
+                    };
+
+                    if (dlg.ShowDialog() == DialogResult.OK)
+                    {
+                        ApplyGlobalSettingsFromDialog(dlg, true, origLiveIconSize);
+                    }
+                    else
+                    {
+                        bool autoExpandChanged = (_config.AutoExpandContainers != origAutoExpand);
+                        bool gridSettingChanged = (_config.AutoDisableSnapToGrid != origAutoDisableGrid);
+                        bool iconSizeChanged = (_config.DesktopIconSize != origIconSize);
+
+                        _config.BackgroundArgb = origBg;
+                        _config.TitleBarArgb = origTitle;
+                        _config.BorderArgb = origBorder;
+                        _config.UseCustomTheme = origUseCustom;
+                        _config.CustomBackgroundArgb = origCustomBg;
+                        _config.CustomTitleBarArgb = origCustomTitle;
+                        _config.CustomBorderArgb = origCustomBorder;
+                        _config.DesktopIconSize = origIconSize;
+                        _config.OverlayAlpha = origAlpha;
+                        _config.HideVeilOnHover = origHideHover;
+                        _config.SnapContainers = origSnap;
+                        _config.SnapDistance = origSnapDist;
+                        _config.AutoExpandContainers = origAutoExpand;
+                        _config.LockLayout = origLock;
+                        _config.AutoDisableSnapToGrid = origAutoDisableGrid;
+
+                        if (iconSizeChanged && _desktop.IsAvailable)
+                        {
+                            int restorePx = origIconSize > 0 ? origIconSize : origLiveIconSize;
+                            _desktop.SetDesktopIconSize(restorePx, _config.AutoDisableSnapToGrid);
+                        }
+                        if (gridSettingChanged && _desktop.IsAvailable)
+                        {
+                            _desktop.EnsureDesktopArrangementMode(_config.AutoDisableSnapToGrid);
+                        }
+                        if (autoExpandChanged || iconSizeChanged)
+                        {
+                            if (autoExpandChanged && _config.AutoExpandContainers)
+                            {
+                                UnparkAllIconsToDesktop();
+                            }
+                            RunSync(true);
+                        }
+                        UpdateAllFormVisuals();
+                    }
+                }
+                finally
+                {
+                    _activeSettingsDialog = null;
+                }
+            }
+        }
+
+        internal void ApplyGlobalSettingsFromDialog(SettingsDialog dlg, bool saveToDisk)
+        {
+            ApplyGlobalSettingsFromDialog(dlg, saveToDisk, _baselineDesktopIconSize);
+        }
+
+        internal void ApplyGlobalSettingsFromDialog(SettingsDialog dlg, bool saveToDisk, int fallbackLiveIconSize)
+        {
+            if (dlg == null) return;
+
+            bool prevAutoExpand = _config.AutoExpandContainers;
+            bool prevAutoDisableGrid = _config.AutoDisableSnapToGrid;
+            int prevIconSize = _config.DesktopIconSize;
+
+            dlg.ApplyValuesTo(_config);
+
+            bool iconSizeChanged = (_config.DesktopIconSize != prevIconSize);
+            if (iconSizeChanged && _desktop.IsAvailable)
+            {
+                int targetPx = _config.DesktopIconSize > 0
+                    ? _config.DesktopIconSize
+                    : (fallbackLiveIconSize > 0 ? fallbackLiveIconSize : _baselineDesktopIconSize);
+                _desktop.SetDesktopIconSize(targetPx, _config.AutoDisableSnapToGrid);
+            }
+
+            if (_config.AutoDisableSnapToGrid != prevAutoDisableGrid && _desktop.IsAvailable)
+            {
+                _desktop.EnsureDesktopArrangementMode(_config.AutoDisableSnapToGrid);
+            }
+
+            if (_config.AutoExpandContainers != prevAutoExpand || iconSizeChanged)
+            {
+                if (_config.AutoExpandContainers != prevAutoExpand && _config.AutoExpandContainers)
+                {
+                    UnparkAllIconsToDesktop();
+                }
+                RunSync(true);
+            }
+
+            UpdateAllFormVisuals();
+
+            if (saveToDisk)
+            {
+                ConfigStore.Save(_configPath, _config);
+            }
+        }
+
+        private void CreateContainerWithDialog(Rectangle bounds, string defaultTitle, bool defaultFallback)
+        {
+            Rectangle validBounds;
+            if (!ContainerLayout.FindNonOverlappingPlacement(bounds, _config.Containers, null, ContainerLayout.GetDesktopAreasSafe(), out validBounds))
+            {
+                MessageBox.Show(
+                    "There is not enough free space on the desktop to place a new container without overlapping (5 px minimum gap required).",
+                    "Desktop Container",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            using (RenameContainerDialog dlg = new RenameContainerDialog(defaultTitle, defaultFallback, "Create Container Container"))
+            {
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    ContainerModel c = new ContainerModel();
+                    c.Title = string.IsNullOrEmpty(dlg.ContainerTitle) ? "Container" : dlg.ContainerTitle;
+                    c.X = validBounds.X;
+                    c.Y = validBounds.Y;
+                    c.Width = Math.Max(ContainerLayout.MinContainerWidth, validBounds.Width);
+                    c.Height = Math.Max(ContainerLayout.MinContainerHeight, validBounds.Height);
+                    _config.Containers.Add(c);
+
+                    if (dlg.IsFallback)
+                    {
+                        ContainerLayout.SetFallbackContainer(_config.Containers, c.Id, true);
+                    }
+
+                    if (_desktop.IsAvailable)
+                    {
+                        List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+                        for (int i = 0; i < icons.Count; i++)
+                        {
+                            if (c.Bounds.Contains(icons[i].Center) && !IsIconAssignedAnywhere(icons[i].Key))
+                            {
+                                c.Icons.Add(icons[i].Key);
+                            }
+                        }
+                    }
+
+                    if (ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
+                    {
+                        ConfigStore.Save(_configPath, _config);
+                    }
+
+                    RebuildContainerForms();
+                    RunSync(true);
+                    ConfigStore.Save(_configPath, _config);
+                }
+            }
+        }
+
+        private bool IsIconAssignedAnywhere(string key)
+        {
+            for (int i = 0; i < _config.Containers.Count; i++)
+            {
+                if (_config.Containers[i].Icons.Contains(key)) return true;
+            }
+            return false;
+        }
+
+        private void RenameContainer(int containerIdx)
+        {
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
+            ContainerModel c = _config.Containers[containerIdx];
+
+            using (RenameContainerDialog dlg = new RenameContainerDialog(c.Title, c.IsFallback, "Edit Container"))
+            {
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    if (!string.IsNullOrEmpty(dlg.ContainerTitle))
+                    {
+                        c.Title = dlg.ContainerTitle;
+                    }
+                    ContainerLayout.SetFallbackContainer(_config.Containers, c.Id, dlg.IsFallback);
+                    UpdateAllFormVisuals();
+                    ConfigStore.Save(_configPath, _config);
+                }
+            }
+        }
+
+        private void UnparkAllIconsToDesktop()
+        {
+            if (!_desktop.IsAvailable) return;
+            List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+            _lastMetrics = _desktop.MeasureIconMetrics(icons);
+            Dictionary<int, Point> moves = IconSyncTracker.ComputeUnparkOnExitMoves(_config, icons, _lastMetrics);
+            foreach (KeyValuePair<int, Point> move in moves)
+            {
+                _desktop.SetIconPosition(move.Key, move.Value.X, move.Value.Y);
+            }
+            for (int i = 0; i < _config.Containers.Count; i++)
+            {
+                _config.Containers[i].ScrollRow = 0;
+            }
+            RefreshCachedIcons();
+        }
+
+        private void DeleteContainer(int containerIdx)
+        {
+            if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
+
+            if (_desktop.IsAvailable)
+            {
+                ContainerModel victim = _config.Containers[containerIdx];
+                List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+                _lastMetrics = _desktop.MeasureIconMetrics(icons);
+                AppConfig single = new AppConfig();
+                single.IconPadding = _config.IconPadding;
+                single.Containers.Add(victim);
+                Dictionary<int, Point> moves = IconSyncTracker.ComputeUnparkOnExitMoves(single, icons, _lastMetrics);
+                foreach (KeyValuePair<int, Point> move in moves)
+                {
+                    _desktop.SetIconPosition(move.Key, move.Value.X, move.Value.Y);
+                }
+            }
+
+            _config.Containers.RemoveAt(containerIdx);
+            if (ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
+            {
+                ConfigStore.Save(_configPath, _config);
+            }
+            RebuildContainerForms();
+            ConfigStore.Save(_configPath, _config);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                DisposeResources();
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void ExitThreadCore()
+        {
+            DisposeResources();
+            base.ExitThreadCore();
+        }
+
+        private void DisposeResources()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            _hoverTimer.Stop();
+            _hoverTimer.Dispose();
+            _syncTimer.Stop();
+            _syncTimer.Dispose();
+            _postDropTimer.Stop();
+            _postDropTimer.Dispose();
+
+            if (_desktop.IsAvailable)
+            {
+                List<DesktopIconState> icons = _desktop.ReadDesktopIcons();
+                _lastMetrics = _desktop.MeasureIconMetrics(icons);
+                Dictionary<int, Point> unparkMoves = IconSyncTracker.ComputeUnparkOnExitMoves(_config, icons, _lastMetrics);
+                foreach (KeyValuePair<int, Point> move in unparkMoves)
+                {
+                    _desktop.SetIconPosition(move.Key, move.Value.X, move.Value.Y);
+                }
+            }
+
+            ConfigStore.Save(_configPath, _config);
+
+            for (int i = 0; i < _veils.Count; i++)
+            {
+                if (_veils[i].IsHandleCreated)
+                {
+                    Win32.SetParent(_veils[i].Handle, IntPtr.Zero);
+                }
+                _veils[i].Close();
+                _veils[i].Dispose();
+            }
+            _veils.Clear();
+
+            for (int i = 0; i < _forms.Count; i++)
+            {
+                if (_forms[i].IsHandleCreated)
+                {
+                    Win32.SetParent(_forms[i].Handle, IntPtr.Zero);
+                }
+                _forms[i].Close();
+                _forms[i].Dispose();
+            }
+            _forms.Clear();
+            _containerHandles.Clear();
+
+            if (_activeAboutDialog != null && !_activeAboutDialog.IsDisposed)
+            {
+                try { _activeAboutDialog.Close(); } catch { }
+                _activeAboutDialog = null;
+            }
+            if (_activeSettingsDialog != null && !_activeSettingsDialog.IsDisposed)
+            {
+                try { _activeSettingsDialog.Close(); } catch { }
+                _activeSettingsDialog = null;
+            }
+            if (_activeContextMenu != null)
+            {
+                try { _activeContextMenu.Close(); } catch { }
+                _activeContextMenu = null;
+            }
+            if (_menuOwnerForm != null)
+            {
+                _menuOwnerForm.Close();
+                _menuOwnerForm.Dispose();
+            }
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+            _trayIconBitmap.Dispose();
+            _msgWindow.DestroyHandle();
+            _wallpaper.Dispose();
+            _desktop.Dispose();
+        }
+    }
+}

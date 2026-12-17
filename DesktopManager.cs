@@ -1,0 +1,983 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+namespace DesktopContainer
+{
+    public sealed class DesktopManager : IDisposable
+    {
+        private static readonly Guid CLSID_ShellWindows = new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39");
+        private static readonly Guid SID_STopLevelBrowser = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837");
+        private static readonly Guid IID_IShellBrowser = new Guid("000214E2-0000-0000-C000-000000000046");
+        private static readonly Guid IID_IShellFolder = new Guid("000214E6-0000-0000-C000-000000000046");
+        private static readonly Guid IID_IShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+
+        private IntPtr _hProgman;
+        private IntPtr _hShellDefView;
+        private IntPtr _hDefViewOwner;
+        private IntPtr _hListView;
+        private IntPtr _hDesktopHost;
+        private IntPtr _hWallpaperWorkerW;
+
+        public IntPtr ListViewHandle { get { return _hListView; } }
+        public IntPtr DesktopHostHandle { get { return VeilHostHandle; } }
+        public bool IsAvailable { get { return _hListView != IntPtr.Zero && Win32.IsWindow(_hListView); } }
+
+        public IntPtr VeilHostHandle
+        {
+            get
+            {
+                if (_hDefViewOwner != IntPtr.Zero && Win32.IsWindow(_hDefViewOwner)) return _hDefViewOwner;
+                return _hDesktopHost;
+            }
+        }
+
+        public bool RefreshHandles()
+        {
+            _hProgman = Win32.FindWindow("Progman", null);
+            _hShellDefView = IntPtr.Zero;
+            _hDefViewOwner = IntPtr.Zero;
+            _hListView = IntPtr.Zero;
+            _hDesktopHost = IntPtr.Zero;
+            _hWallpaperWorkerW = IntPtr.Zero;
+
+            if (_hProgman == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr msgResult;
+            Win32.SendMessageTimeout(_hProgman, 0x052C, new IntPtr(0x0D), new IntPtr(0x01), Win32.SMTO_ABORTIFHUNG, 200, out msgResult);
+
+            IntPtr defViewUnderProgman = Win32.FindWindowEx(_hProgman, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defViewUnderProgman != IntPtr.Zero)
+            {
+                _hShellDefView = defViewUnderProgman;
+                _hDefViewOwner = _hProgman;
+                _hDesktopHost = _hProgman;
+                _hWallpaperWorkerW = Win32.FindWindowEx(_hProgman, IntPtr.Zero, "WorkerW", null);
+            }
+            else
+            {
+                Win32.EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+                {
+                    IntPtr sdv = Win32.FindWindowEx(hWnd, IntPtr.Zero, "SHELLDLL_DefView", null);
+                    if (sdv != IntPtr.Zero)
+                    {
+                        _hShellDefView = sdv;
+                        _hDefViewOwner = hWnd;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+
+                if (_hDefViewOwner != IntPtr.Zero)
+                {
+                    _hDesktopHost = _hDefViewOwner;
+                    _hWallpaperWorkerW = Win32.FindWindowEx(IntPtr.Zero, _hDefViewOwner, "WorkerW", null);
+                }
+            }
+
+            if (_hShellDefView != IntPtr.Zero)
+            {
+                _hListView = Win32.FindWindowEx(_hShellDefView, IntPtr.Zero, "SysListView32", "FolderView");
+                if (_hListView == IntPtr.Zero)
+                {
+                    _hListView = Win32.FindWindowEx(_hShellDefView, IntPtr.Zero, "SysListView32", null);
+                }
+            }
+
+            return IsAvailable;
+        }
+
+        public bool IsDesktopWindow(IntPtr hwnd, ICollection<IntPtr> ownContainerHandles)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            if (ownContainerHandles != null && ownContainerHandles.Contains(hwnd)) return true;
+            if (hwnd == _hListView || hwnd == _hShellDefView || hwnd == _hProgman ||
+                hwnd == _hDesktopHost || hwnd == _hWallpaperWorkerW || hwnd == _hDefViewOwner)
+            {
+                return true;
+            }
+
+            IntPtr root = Win32.GetAncestor(hwnd, Win32.GA_ROOT);
+            if (ownContainerHandles != null && ownContainerHandles.Contains(root)) return true;
+            if (root == _hProgman || root == _hDefViewOwner || root == _hDesktopHost || root == _hWallpaperWorkerW)
+            {
+                return true;
+            }
+
+            string cls = Win32.GetClassNameString(hwnd);
+            if (cls == "SysListView32" || cls == "SHELLDLL_DefView" || cls == "Progman" || cls == "WorkerW")
+            {
+                if (root == _hProgman || root == _hDefViewOwner || root == _hDesktopHost)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void AttachContainerWindow(IntPtr hwndContainer, Rectangle screenBounds, byte alpha)
+        {
+            if (hwndContainer == IntPtr.Zero) return;
+
+            IntPtr host = VeilHostHandle;
+            if (host != IntPtr.Zero && Win32.IsWindow(host))
+            {
+                IntPtr currentParent = Win32.GetParent(hwndContainer);
+                if (currentParent != host)
+                {
+                    long style = Win32.GetWindowLongPtr(hwndContainer, Win32.GWL_STYLE).ToInt64();
+                    style = (style & ~(long)Win32.WS_POPUP) | Win32.WS_CHILD | Win32.WS_CLIPSIBLINGS | Win32.WS_VISIBLE;
+                    Win32.SetWindowLongPtr(hwndContainer, Win32.GWL_STYLE, new IntPtr(style));
+
+                    Win32.SetParent(hwndContainer, host);
+                }
+
+                long exStyle = Win32.GetWindowLongPtr(hwndContainer, Win32.GWL_EXSTYLE).ToInt64();
+                exStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE;
+                Win32.SetWindowLongPtr(hwndContainer, Win32.GWL_EXSTYLE, new IntPtr(exStyle));
+
+                Win32.SetLayeredWindowAttributes(hwndContainer, 0, alpha, Win32.LWA_ALPHA);
+
+                Win32.POINT pt = new Win32.POINT(screenBounds.X, screenBounds.Y);
+                Win32.ScreenToClient(host, ref pt);
+
+                Win32.SetWindowPos(
+                    hwndContainer,
+                    Win32.HWND_TOP,
+                    pt.X,
+                    pt.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW | Win32.SWP_FRAMECHANGED);
+            }
+            else
+            {
+                Win32.SetLayeredWindowAttributes(hwndContainer, 0, alpha, Win32.LWA_ALPHA);
+                Win32.SetWindowPos(
+                    hwndContainer,
+                    Win32.HWND_BOTTOM,
+                    screenBounds.X,
+                    screenBounds.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW | Win32.SWP_FRAMECHANGED);
+            }
+        }
+
+        public void PositionContainerWindow(IntPtr hwndContainer, Rectangle screenBounds)
+        {
+            if (hwndContainer == IntPtr.Zero) return;
+
+            IntPtr host = VeilHostHandle;
+            if (host != IntPtr.Zero && Win32.IsWindow(host))
+            {
+                Win32.POINT pt = new Win32.POINT(screenBounds.X, screenBounds.Y);
+                Win32.ScreenToClient(host, ref pt);
+                Win32.SetWindowPos(
+                    hwndContainer,
+                    IntPtr.Zero,
+                    pt.X,
+                    pt.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+            }
+            else
+            {
+                Win32.SetWindowPos(
+                    hwndContainer,
+                    Win32.HWND_BOTTOM,
+                    screenBounds.X,
+                    screenBounds.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+            }
+        }
+
+        public void AttachVeilWindow(IntPtr hwndVeil, Rectangle screenBounds, byte alpha, bool visible)
+        {
+            if (hwndVeil == IntPtr.Zero) return;
+
+            IntPtr veilHost = VeilHostHandle;
+            uint visFlag = (visible && alpha > 0) ? Win32.SWP_SHOWWINDOW : Win32.SWP_HIDEWINDOW;
+
+            if (veilHost != IntPtr.Zero && Win32.IsWindow(veilHost))
+            {
+                IntPtr currentParent = Win32.GetParent(hwndVeil);
+                if (currentParent != veilHost)
+                {
+                    long style = Win32.GetWindowLongPtr(hwndVeil, Win32.GWL_STYLE).ToInt64();
+                    style = (style & ~(long)Win32.WS_POPUP) | Win32.WS_CHILD | Win32.WS_CLIPSIBLINGS;
+                    if (visible && alpha > 0) style |= Win32.WS_VISIBLE;
+                    else style &= ~(long)Win32.WS_VISIBLE;
+                    Win32.SetWindowLongPtr(hwndVeil, Win32.GWL_STYLE, new IntPtr(style));
+
+                    Win32.SetParent(hwndVeil, veilHost);
+                }
+
+                long exStyle = Win32.GetWindowLongPtr(hwndVeil, Win32.GWL_EXSTYLE).ToInt64();
+                exStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE;
+                Win32.SetWindowLongPtr(hwndVeil, Win32.GWL_EXSTYLE, new IntPtr(exStyle));
+
+                Win32.SetLayeredWindowAttributes(hwndVeil, 0, alpha, Win32.LWA_ALPHA);
+
+                Win32.POINT pt = new Win32.POINT(screenBounds.X, screenBounds.Y);
+                Win32.ScreenToClient(veilHost, ref pt);
+
+                Win32.SetWindowPos(
+                    hwndVeil,
+                    Win32.HWND_TOP,
+                    pt.X,
+                    pt.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED | visFlag);
+            }
+            else
+            {
+                long exStyle = Win32.GetWindowLongPtr(hwndVeil, Win32.GWL_EXSTYLE).ToInt64();
+                exStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE;
+                Win32.SetWindowLongPtr(hwndVeil, Win32.GWL_EXSTYLE, new IntPtr(exStyle));
+                Win32.SetLayeredWindowAttributes(hwndVeil, 0, alpha, Win32.LWA_ALPHA);
+
+                Win32.SetWindowPos(
+                    hwndVeil,
+                    Win32.HWND_BOTTOM,
+                    screenBounds.X,
+                    screenBounds.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED | visFlag);
+            }
+        }
+
+        public void PositionVeilWindow(IntPtr hwndVeil, Rectangle screenBounds, bool visible)
+        {
+            if (hwndVeil == IntPtr.Zero) return;
+
+            IntPtr veilHost = VeilHostHandle;
+            uint visFlag = visible ? Win32.SWP_SHOWWINDOW : Win32.SWP_HIDEWINDOW;
+
+            if (veilHost != IntPtr.Zero && Win32.IsWindow(veilHost))
+            {
+                Win32.POINT pt = new Win32.POINT(screenBounds.X, screenBounds.Y);
+                Win32.ScreenToClient(veilHost, ref pt);
+                Win32.SetWindowPos(
+                    hwndVeil,
+                    IntPtr.Zero,
+                    pt.X,
+                    pt.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | visFlag);
+            }
+            else
+            {
+                Win32.SetWindowPos(
+                    hwndVeil,
+                    Win32.HWND_BOTTOM,
+                    screenBounds.X,
+                    screenBounds.Y,
+                    screenBounds.Width,
+                    screenBounds.Height,
+                    Win32.SWP_NOACTIVATE | visFlag);
+            }
+        }
+
+        public void RestackDesktopLayers(IList<IntPtr> containerHandles, IList<IntPtr> visibleVeilHandles)
+        {
+            IntPtr host = VeilHostHandle;
+            if (host != IntPtr.Zero && Win32.IsWindow(host))
+            {
+                // Order inside Progman / DefView host from top to bottom:
+                // 1. ContainerForm hollow frames (titlebar + resize borders + scrollbar)
+                // 2. Visible ContainerVeilForm click-through wallpaper overlays
+                // 3. SHELLDLL_DefView (SysListView32 desktop icons)
+                // 4. WorkerW (desktop wallpaper)
+                IntPtr prev = Win32.HWND_TOP;
+
+                if (containerHandles != null)
+                {
+                    for (int i = 0; i < containerHandles.Count; i++)
+                    {
+                        IntPtr fh = containerHandles[i];
+                        if (fh != IntPtr.Zero && Win32.IsWindow(fh))
+                        {
+                            Win32.SetWindowPos(fh, prev, 0, 0, 0, 0, Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+                            prev = fh;
+                        }
+                    }
+                }
+
+                if (visibleVeilHandles != null)
+                {
+                    for (int i = 0; i < visibleVeilHandles.Count; i++)
+                    {
+                        IntPtr vh = visibleVeilHandles[i];
+                        if (vh != IntPtr.Zero && Win32.IsWindow(vh))
+                        {
+                            Win32.SetWindowPos(vh, prev, 0, 0, 0, 0, Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+                            prev = vh;
+                        }
+                    }
+                }
+            }
+            else if (containerHandles != null)
+            {
+                for (int i = 0; i < containerHandles.Count; i++)
+                {
+                    IntPtr fh = containerHandles[i];
+                    if (fh != IntPtr.Zero && Win32.IsWindow(fh))
+                    {
+                        Win32.SetWindowPos(fh, Win32.HWND_BOTTOM, 0, 0, 0, 0, Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+                    }
+                }
+            }
+        }
+
+        public bool IsZOrderHealthy(IList<IntPtr> containerHandles, IList<IntPtr> visibleVeilHandles)
+        {
+            IntPtr host = VeilHostHandle;
+            if (host == IntPtr.Zero || !Win32.IsWindow(host)) return true;
+
+            HashSet<IntPtr> mustBeAboveDefView = new HashSet<IntPtr>();
+
+            if (containerHandles != null)
+            {
+                for (int i = 0; i < containerHandles.Count; i++)
+                {
+                    IntPtr fh = containerHandles[i];
+                    if (fh == IntPtr.Zero || !Win32.IsWindow(fh)) return false;
+                    if (Win32.GetParent(fh) != host) return false;
+                    if (!Win32.IsWindowVisible(fh)) return false;
+                    mustBeAboveDefView.Add(fh);
+                }
+            }
+
+            if (visibleVeilHandles != null)
+            {
+                for (int i = 0; i < visibleVeilHandles.Count; i++)
+                {
+                    IntPtr vh = visibleVeilHandles[i];
+                    if (vh == IntPtr.Zero || !Win32.IsWindow(vh)) return false;
+                    if (Win32.GetParent(vh) != host) return false;
+                    if (!Win32.IsWindowVisible(vh)) return false;
+                    mustBeAboveDefView.Add(vh);
+                }
+            }
+
+            if (mustBeAboveDefView.Count > 0 && _hShellDefView != IntPtr.Zero)
+            {
+                bool seenDefView = false;
+                IntPtr cur = Win32.GetWindow(host, Win32.GW_CHILD);
+                while (cur != IntPtr.Zero)
+                {
+                    if (cur == _hShellDefView)
+                    {
+                        seenDefView = true;
+                    }
+                    else if (mustBeAboveDefView.Contains(cur) && seenDefView)
+                    {
+                        return false;
+                    }
+                    cur = Win32.GetWindow(cur, Win32.GW_HWNDNEXT);
+                }
+            }
+
+            return true;
+        }
+
+        public void EnsureDesktopArrangementMode(bool disableSnapToGrid)
+        {
+            const uint FWF_AUTOARRANGE = 0x00000001;
+            const uint FWF_SNAPTOGRID = 0x00000004;
+            const int CMD_TOGGLE_AUTOARRANGE = 0x7051;
+            const int CMD_TOGGLE_SNAPTOGRID = 0x7052;
+
+            if (_hListView != IntPtr.Zero && Win32.IsWindow(_hListView) &&
+                _hShellDefView != IntPtr.Zero && Win32.IsWindow(_hShellDefView))
+            {
+                long style = Win32.GetWindowLongPtr(_hListView, Win32.GWL_STYLE).ToInt64();
+                if ((style & Win32.LVS_AUTOARRANGE) != 0)
+                {
+                    Win32.SendMessage(_hShellDefView, Win32.WM_COMMAND, new IntPtr(CMD_TOGGLE_AUTOARRANGE), IntPtr.Zero);
+                }
+
+                if (disableSnapToGrid)
+                {
+                    int exStyle = Win32.SendMessage(_hListView, Win32.LVM_GETEXTENDEDLISTVIEWSTYLE, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                    if ((exStyle & Win32.LVS_EX_SNAPTOGRID) != 0)
+                    {
+                        Win32.SendMessage(_hShellDefView, Win32.WM_COMMAND, new IntPtr(CMD_TOGGLE_SNAPTOGRID), IntPtr.Zero);
+                    }
+                }
+            }
+
+            try
+            {
+                Type shellWindowsType = Type.GetTypeFromCLSID(CLSID_ShellWindows);
+                if (shellWindowsType != null)
+                {
+                    object shellWindows = Activator.CreateInstance(shellWindowsType);
+                    if (shellWindows != null)
+                    {
+                        try
+                        {
+                            object[] args = new object[] { null, null, 8 /* SWC_DESKTOP */, 0, 1 /* SWFO_NEEDDISPATCH */ };
+                            ParameterModifier pm = new ParameterModifier(5);
+                            pm[0] = true;
+                            pm[1] = true;
+                            pm[3] = true;
+                            object desktopWindow = shellWindowsType.InvokeMember(
+                                "FindWindowSW",
+                                BindingFlags.InvokeMethod,
+                                null,
+                                shellWindows,
+                                args,
+                                new ParameterModifier[] { pm },
+                                null,
+                                null);
+
+                            if (desktopWindow != null)
+                            {
+                                try
+                                {
+                                    object doc = desktopWindow.GetType().InvokeMember("Document", BindingFlags.GetProperty, null, desktopWindow, null);
+                                    if (doc != null)
+                                    {
+                                        try
+                                        {
+                                            object flagsObj = doc.GetType().InvokeMember("FolderFlags", BindingFlags.GetProperty, null, doc, null);
+                                            uint currentFlags = Convert.ToUInt32(flagsObj);
+                                            uint desiredFlags = currentFlags & ~FWF_AUTOARRANGE;
+                                            if (disableSnapToGrid)
+                                            {
+                                                desiredFlags &= ~FWF_SNAPTOGRID;
+                                            }
+                                            if (desiredFlags != currentFlags)
+                                            {
+                                                doc.GetType().InvokeMember("FolderFlags", BindingFlags.SetProperty, null, doc, new object[] { unchecked((int)desiredFlags) });
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            if (Marshal.IsComObject(doc)) Marshal.ReleaseComObject(doc);
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    if (Marshal.IsComObject(desktopWindow)) Marshal.ReleaseComObject(desktopWindow);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (Marshal.IsComObject(shellWindows)) Marshal.ReleaseComObject(shellWindows);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (_hListView != IntPtr.Zero && Win32.IsWindow(_hListView))
+            {
+                long style = Win32.GetWindowLongPtr(_hListView, Win32.GWL_STYLE).ToInt64();
+                if ((style & Win32.LVS_AUTOARRANGE) != 0)
+                {
+                    Win32.SetWindowLongPtr(_hListView, Win32.GWL_STYLE, new IntPtr(style & ~Win32.LVS_AUTOARRANGE));
+                }
+
+                if (disableSnapToGrid)
+                {
+                    int exStyle = Win32.SendMessage(_hListView, Win32.LVM_GETEXTENDEDLISTVIEWSTYLE, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                    if ((exStyle & Win32.LVS_EX_SNAPTOGRID) != 0)
+                    {
+                        Win32.SendMessage(
+                            _hListView,
+                            Win32.LVM_SETEXTENDEDLISTVIEWSTYLE,
+                            new IntPtr(Win32.LVS_EX_SNAPTOGRID),
+                            IntPtr.Zero);
+                    }
+                }
+            }
+        }
+
+        public void EnsureArrangementFlagsIfNeeded(bool disableSnapToGrid)
+        {
+            if (_hListView == IntPtr.Zero || !Win32.IsWindow(_hListView)) return;
+
+            bool needsUpdate = false;
+            long style = Win32.GetWindowLongPtr(_hListView, Win32.GWL_STYLE).ToInt64();
+            if ((style & Win32.LVS_AUTOARRANGE) != 0) needsUpdate = true;
+
+            if (disableSnapToGrid)
+            {
+                int exStyle = Win32.SendMessage(_hListView, Win32.LVM_GETEXTENDEDLISTVIEWSTYLE, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                if ((exStyle & Win32.LVS_EX_SNAPTOGRID) != 0) needsUpdate = true;
+            }
+
+            if (needsUpdate)
+            {
+                EnsureDesktopArrangementMode(disableSnapToGrid);
+            }
+        }
+
+        private static bool TryAcquireDesktopFolderView(out IFolderViewCom folderView, List<object> comToRelease)
+        {
+            folderView = null;
+            try
+            {
+                Type shellWindowsType = Type.GetTypeFromCLSID(CLSID_ShellWindows);
+                if (shellWindowsType == null) return false;
+
+                object shellWindows = Activator.CreateInstance(shellWindowsType);
+                if (shellWindows == null) return false;
+                comToRelease.Add(shellWindows);
+
+                object[] args = new object[] { null, null, 8 /* SWC_DESKTOP */, 0, 1 /* SWFO_NEEDDISPATCH */ };
+                ParameterModifier pm = new ParameterModifier(5);
+                pm[0] = true;
+                pm[1] = true;
+                pm[3] = true;
+
+                object desktopDisp = shellWindowsType.InvokeMember(
+                    "FindWindowSW",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    shellWindows,
+                    args,
+                    new ParameterModifier[] { pm },
+                    null,
+                    null);
+
+                if (desktopDisp == null) return false;
+                comToRelease.Add(desktopDisp);
+
+                IServiceProviderCom sp = desktopDisp as IServiceProviderCom;
+                if (sp == null) return false;
+
+                Guid sid = SID_STopLevelBrowser;
+                Guid iidBrowser = IID_IShellBrowser;
+                object browserObj;
+                if (sp.QueryService(ref sid, ref iidBrowser, out browserObj) < 0 || browserObj == null) return false;
+                comToRelease.Add(browserObj);
+
+                IShellBrowserCom sb = browserObj as IShellBrowserCom;
+                if (sb == null) return false;
+
+                object shellViewObj;
+                if (sb.QueryActiveShellView(out shellViewObj) < 0 || shellViewObj == null) return false;
+                comToRelease.Add(shellViewObj);
+
+                folderView = shellViewObj as IFolderViewCom;
+                return folderView != null;
+            }
+            catch
+            {
+                folderView = null;
+                return false;
+            }
+        }
+
+        private static void ReleaseComList(List<object> list)
+        {
+            for (int i = list.Count - 1; i >= 0; i--)
+            {
+                object obj = list[i];
+                if (obj != null && Marshal.IsComObject(obj))
+                {
+                    try { Marshal.ReleaseComObject(obj); } catch { }
+                }
+            }
+            list.Clear();
+        }
+
+        public List<DesktopIconState> ReadDesktopIcons()
+        {
+            List<DesktopIconState> result = new List<DesktopIconState>();
+            if (!IsAvailable) return result;
+
+            List<object> comCleanup = new List<object>();
+            try
+            {
+                IFolderViewCom fv;
+                if (!TryAcquireDesktopFolderView(out fv, comCleanup))
+                {
+                    return result;
+                }
+
+                int count;
+                if (fv.ItemCount(Win32.SVGIO_ALLVIEW, out count) < 0 || count <= 0 || count > 4096)
+                {
+                    return result;
+                }
+
+                Guid iidFolder = IID_IShellFolder;
+                object folderObj;
+                if (fv.GetFolder(ref iidFolder, out folderObj) >= 0 && folderObj != null)
+                {
+                    comCleanup.Add(folderObj);
+                }
+
+                int cellW = 86;
+                int cellH = 96;
+                Win32.POINT spacingPt = new Win32.POINT();
+                if (fv.GetSpacing(ref spacingPt) >= 0 && spacingPt.X >= 36 && spacingPt.Y >= 36)
+                {
+                    cellW = Math.Min(300, spacingPt.X);
+                    cellH = Math.Min(300, spacingPt.Y);
+                }
+                else
+                {
+                    int spacing = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                    int sx = spacing & 0xFFFF;
+                    int sy = (spacing >> 16) & 0xFFFF;
+                    if (sx >= 36 && sx <= 300) cellW = sx;
+                    if (sy >= 36 && sy <= 300) cellH = sy;
+                }
+
+                int boxW = Math.Max(32, cellW - 12);
+                int boxH = Math.Max(36, cellH - 8);
+
+                List<DesktopIconState> rawItems = new List<DesktopIconState>(count);
+                Dictionary<string, int> labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr pidl;
+                    if (fv.Item(i, out pidl) < 0 || pidl == IntPtr.Zero) continue;
+
+                    try
+                    {
+                        string label = ReadPidlDisplayName(folderObj, pidl);
+                        if (string.IsNullOrEmpty(label))
+                        {
+                            label = "Item_" + i;
+                        }
+
+                        Win32.POINT pos;
+                        if (fv.GetItemPosition(pidl, out pos) < 0)
+                        {
+                            continue;
+                        }
+
+                        Win32.POINT screenPos = pos;
+                        Win32.ClientToScreen(_hListView, ref screenPos);
+
+                        Rectangle bounds = new Rectangle(screenPos.X - 14, screenPos.Y - 4, boxW, boxH);
+
+                        DesktopIconState item = new DesktopIconState();
+                        item.Index = i;
+                        item.Label = label;
+                        item.X = screenPos.X;
+                        item.Y = screenPos.Y;
+                        item.Bounds = bounds;
+                        rawItems.Add(item);
+
+                        int existingCount;
+                        labelCounts.TryGetValue(label, out existingCount);
+                        labelCounts[label] = existingCount + 1;
+                    }
+                    finally
+                    {
+                        Marshal.FreeCoTaskMem(pidl);
+                    }
+                }
+
+                Dictionary<string, int> occurrence = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < rawItems.Count; i++)
+                {
+                    DesktopIconState item = rawItems[i];
+                    int totalForLabel = labelCounts[item.Label];
+                    if (totalForLabel <= 1)
+                    {
+                        item.Key = item.Label;
+                    }
+                    else
+                    {
+                        int occ;
+                        occurrence.TryGetValue(item.Label, out occ);
+                        occ++;
+                        occurrence[item.Label] = occ;
+                        item.Key = item.Label + "#" + occ;
+                    }
+                    result.Add(item);
+                }
+            }
+            finally
+            {
+                ReleaseComList(comCleanup);
+            }
+
+            return result;
+        }
+
+        private static string ReadPidlDisplayName(object parentShellFolder, IntPtr childPidl)
+        {
+            if (parentShellFolder == null || childPidl == IntPtr.Zero) return string.Empty;
+            Guid iidItem = IID_IShellItem;
+            IShellItemCom shellItem;
+            int hr = Win32.SHCreateItemWithParent(IntPtr.Zero, parentShellFolder, childPidl, ref iidItem, out shellItem);
+            if (hr < 0 || shellItem == null) return string.Empty;
+
+            try
+            {
+                string displayName;
+                if (shellItem.GetDisplayName(Win32.SIGDN_NORMALDISPLAY, out displayName) >= 0 && displayName != null)
+                {
+                    return displayName;
+                }
+                return string.Empty;
+            }
+            finally
+            {
+                if (Marshal.IsComObject(shellItem))
+                {
+                    Marshal.ReleaseComObject(shellItem);
+                }
+            }
+        }
+
+        public bool SetIconPosition(int index, int screenX, int screenY)
+        {
+            bool rejected;
+            return SetIconPosition(index, screenX, screenY, out rejected);
+        }
+
+        public bool SetIconPosition(int index, int screenX, int screenY, out bool offscreenRejected)
+        {
+            offscreenRejected = false;
+            if (!IsAvailable) return false;
+
+            bool wantsOffscreen = ContainerLayout.IsParkedPosition(screenX, screenY);
+            if (wantsOffscreen)
+            {
+                EnsureArrangementFlagsIfNeeded(true);
+            }
+
+            SendPositionByValue(index, screenX, screenY);
+
+            if (wantsOffscreen)
+            {
+                Point actual;
+                if (TryReadItemScreenPositionCom(index, out actual) && !ContainerLayout.IsParkedPosition(actual.X, actual.Y))
+                {
+                    TryPositionViaFolderViewCom(index, screenX, screenY);
+                    if (TryReadItemScreenPositionCom(index, out actual) && !ContainerLayout.IsParkedPosition(actual.X, actual.Y))
+                    {
+                        Rectangle vs = ContainerLayout.GetVirtualScreenSafe();
+                        int negX = Math.Max(-16000, vs.Left - 4000);
+                        int negY = Math.Max(-16000, vs.Top - 4000);
+                        SendPositionByValue(index, negX, negY);
+
+                        if (TryReadItemScreenPositionCom(index, out actual) && !ContainerLayout.IsParkedPosition(actual.X, actual.Y))
+                        {
+                            offscreenRejected = true;
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private void SendPositionByValue(int index, int screenX, int screenY)
+        {
+            Win32.POINT clientPt = new Win32.POINT(screenX, screenY);
+            Win32.ScreenToClient(_hListView, ref clientPt);
+            int clampedX = Math.Max(-30000, Math.Min(30000, clientPt.X));
+            int clampedY = Math.Max(-30000, Math.Min(30000, clientPt.Y));
+            Win32.SendMessage(_hListView, Win32.LVM_SETITEMPOSITION, new IntPtr(index), Win32.MakePointLParam(clampedX, clampedY));
+        }
+
+        private void TryPositionViaFolderViewCom(int index, int screenX, int screenY)
+        {
+            List<object> comCleanup = new List<object>();
+            try
+            {
+                IFolderViewCom fv;
+                if (!TryAcquireDesktopFolderView(out fv, comCleanup)) return;
+
+                IntPtr pidl;
+                if (fv.Item(index, out pidl) < 0 || pidl == IntPtr.Zero) return;
+                try
+                {
+                    Win32.POINT clientPt = new Win32.POINT(screenX, screenY);
+                    Win32.ScreenToClient(_hListView, ref clientPt);
+                    fv.SelectAndPositionItems(1, new IntPtr[] { pidl }, new Win32.POINT[] { clientPt }, Win32.SVSI_POSITIONITEM);
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(pidl);
+                }
+            }
+            finally
+            {
+                ReleaseComList(comCleanup);
+            }
+        }
+
+        private bool TryReadItemScreenPositionCom(int index, out Point screenPos)
+        {
+            screenPos = Point.Empty;
+            List<object> comCleanup = new List<object>();
+            try
+            {
+                IFolderViewCom fv;
+                if (!TryAcquireDesktopFolderView(out fv, comCleanup)) return false;
+
+                IntPtr pidl;
+                if (fv.Item(index, out pidl) < 0 || pidl == IntPtr.Zero) return false;
+                try
+                {
+                    Win32.POINT pos;
+                    if (fv.GetItemPosition(pidl, out pos) < 0) return false;
+                    Win32.ClientToScreen(_hListView, ref pos);
+                    screenPos = new Point(pos.X, pos.Y);
+                    return true;
+                }
+                finally
+                {
+                    Marshal.FreeCoTaskMem(pidl);
+                }
+            }
+            finally
+            {
+                ReleaseComList(comCleanup);
+            }
+        }
+
+        public bool TryGetDesktopIconSize(out int iconSizePx)
+        {
+            iconSizePx = 0;
+            if (!IsAvailable) return false;
+
+            List<object> comCleanup = new List<object>();
+            try
+            {
+                IFolderViewCom fv;
+                if (!TryAcquireDesktopFolderView(out fv, comCleanup)) return false;
+
+                IFolderView2Com fv2 = fv as IFolderView2Com;
+                if (fv2 == null) return false;
+
+                int viewMode;
+                int imageSize;
+                if (fv2.GetViewModeAndIconSize(out viewMode, out imageSize) >= 0 &&
+                    imageSize >= 16 && imageSize <= 256)
+                {
+                    iconSizePx = imageSize;
+                    return true;
+                }
+                return false;
+            }
+            catch
+            {
+                iconSizePx = 0;
+                return false;
+            }
+            finally
+            {
+                ReleaseComList(comCleanup);
+            }
+        }
+
+        public bool SetDesktopIconSize(int iconSizePx, bool disableSnapToGrid)
+        {
+            if (iconSizePx <= 0 || !IsAvailable) return false;
+
+            int clampedSize = Math.Max(16, Math.Min(256, iconSizePx));
+            bool applied = false;
+
+            List<object> comCleanup = new List<object>();
+            try
+            {
+                IFolderViewCom fv;
+                if (!TryAcquireDesktopFolderView(out fv, comCleanup)) return false;
+
+                IFolderView2Com fv2 = fv as IFolderView2Com;
+                if (fv2 == null) return false;
+
+                int curMode;
+                int curSize;
+                if (fv2.GetViewModeAndIconSize(out curMode, out curSize) >= 0 &&
+                    curMode == Win32.FVM_ICON &&
+                    curSize == clampedSize)
+                {
+                    applied = true;
+                }
+                else
+                {
+                    int hr = fv2.SetViewModeAndIconSize(Win32.FVM_ICON, clampedSize);
+                    applied = (hr >= 0);
+                }
+            }
+            catch
+            {
+                applied = false;
+            }
+            finally
+            {
+                ReleaseComList(comCleanup);
+            }
+
+            if (applied)
+            {
+                EnsureDesktopArrangementMode(disableSnapToGrid);
+            }
+
+            return applied;
+        }
+
+        public IconMetrics MeasureIconMetrics(IList<DesktopIconState> currentIcons)
+        {
+            IconMetrics metrics = new IconMetrics();
+            metrics.CellWidth = 86;
+            metrics.CellHeight = 96;
+            metrics.AnchorOffsetX = 14;
+            metrics.AnchorOffsetY = 4;
+
+            if (IsAvailable)
+            {
+                int spacing = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                int sx = spacing & 0xFFFF;
+                int sy = (spacing >> 16) & 0xFFFF;
+                if (sx >= 36 && sx <= 300) metrics.CellWidth = sx;
+                if (sy >= 36 && sy <= 300) metrics.CellHeight = sy;
+            }
+
+            if (currentIcons != null && currentIcons.Count > 0)
+            {
+                DesktopIconState sample = currentIcons[0];
+                if (sample.Bounds.Width > 0 && sample.Bounds.Height > 0)
+                {
+                    metrics.AnchorOffsetX = Math.Max(0, sample.X - sample.Bounds.Left);
+                    metrics.AnchorOffsetY = Math.Max(0, sample.Y - sample.Bounds.Top);
+                    if (sample.Bounds.Width + 10 > metrics.CellWidth)
+                    {
+                        metrics.CellWidth = Math.Min(300, sample.Bounds.Width + 10);
+                    }
+                    if (sample.Bounds.Height + 8 > metrics.CellHeight)
+                    {
+                        metrics.CellHeight = Math.Min(300, sample.Bounds.Height + 8);
+                    }
+                }
+            }
+
+            return metrics;
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+}
