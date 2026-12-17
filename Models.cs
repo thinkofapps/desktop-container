@@ -223,6 +223,9 @@ namespace DesktopContainer
         public int AnchorOffsetX;
         public int AnchorOffsetY;
         public int LogicalIconSize;
+        public int PhysicalIconSize;
+        public int ListViewInsetX;
+        public int ListViewInsetY;
     }
 
     public enum HitZone
