@@ -119,6 +119,18 @@ namespace DesktopContainer
             {
                 config.DesktopIconSize = 0;
             }
+            if (config.IconSpacingPercent <= 0)
+            {
+                config.IconSpacingPercent = 100;
+            }
+            else if (config.IconSpacingPercent < 60)
+            {
+                config.IconSpacingPercent = 60;
+            }
+            else if (config.IconSpacingPercent > 160)
+            {
+                config.IconSpacingPercent = 160;
+            }
             if (config.BackgroundArgb == 0 && config.TitleBarArgb == 0 && config.BorderArgb == 0)
             {
                 ContainerTheme defTheme = ContainerTheme.Default;

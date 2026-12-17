@@ -20,6 +20,8 @@ namespace DesktopContainer
         private IntPtr _hListView;
         private IntPtr _hDesktopHost;
         private IntPtr _hWallpaperWorkerW;
+        private int _lastAppliedSpacingX = -1;
+        private int _lastAppliedSpacingY = -1;
 
         public IntPtr ListViewHandle { get { return _hListView; } }
         public IntPtr DesktopHostHandle { get { return VeilHostHandle; } }
@@ -42,6 +44,8 @@ namespace DesktopContainer
             _hListView = IntPtr.Zero;
             _hDesktopHost = IntPtr.Zero;
             _hWallpaperWorkerW = IntPtr.Zero;
+            _lastAppliedSpacingX = -1;
+            _lastAppliedSpacingY = -1;
 
             if (_hProgman == IntPtr.Zero)
             {
@@ -603,6 +607,11 @@ namespace DesktopContainer
 
         public List<DesktopIconState> ReadDesktopIcons()
         {
+            return ReadDesktopIcons(0, 100);
+        }
+
+        public List<DesktopIconState> ReadDesktopIcons(int configuredIconSizePx, int spacingPercent)
+        {
             List<DesktopIconState> result = new List<DesktopIconState>();
             if (!IsAvailable) return result;
 
@@ -628,25 +637,28 @@ namespace DesktopContainer
                     comCleanup.Add(folderObj);
                 }
 
-                int cellW = 86;
-                int cellH = 96;
-                Win32.POINT spacingPt = new Win32.POINT();
-                if (fv.GetSpacing(ref spacingPt) >= 0 && spacingPt.X >= 36 && spacingPt.Y >= 36)
+                int effectiveLogicalSize = configuredIconSizePx;
+                if (effectiveLogicalSize <= 0)
                 {
-                    cellW = Math.Min(300, spacingPt.X);
-                    cellH = Math.Min(300, spacingPt.Y);
-                }
-                else
-                {
-                    int spacing = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
-                    int sx = spacing & 0xFFFF;
-                    int sy = (spacing >> 16) & 0xFFFF;
-                    if (sx >= 36 && sx <= 300) cellW = sx;
-                    if (sy >= 36 && sy <= 300) cellH = sy;
+                    IFolderView2Com fv2 = fv as IFolderView2Com;
+                    int vm;
+                    int liveSz;
+                    if (fv2 != null && fv2.GetViewModeAndIconSize(out vm, out liveSz) >= 0 && liveSz >= 16 && liveSz <= 256)
+                    {
+                        effectiveLogicalSize = liveSz;
+                    }
+                    else
+                    {
+                        effectiveLogicalSize = 48;
+                    }
                 }
 
-                int boxW = Math.Max(32, cellW - 12);
-                int boxH = Math.Max(36, cellH - 8);
+                double dpiScale = Win32.GetDpiScaleForWindow(_hListView);
+                IconMetrics propMetrics = ContainerLayout.ComputeProportionalIconMetrics(effectiveLogicalSize, dpiScale, spacingPercent);
+                int boxW = Math.Max(24, propMetrics.CellWidth - 4);
+                int boxH = Math.Max(28, propMetrics.CellHeight - 4);
+                int anchorX = propMetrics.AnchorOffsetX;
+                int anchorY = propMetrics.AnchorOffsetY;
 
                 List<DesktopIconState> rawItems = new List<DesktopIconState>(count);
                 Dictionary<string, int> labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -673,7 +685,7 @@ namespace DesktopContainer
                         Win32.POINT screenPos = pos;
                         Win32.ClientToScreen(_hListView, ref screenPos);
 
-                        Rectangle bounds = new Rectangle(screenPos.X - 14, screenPos.Y - 4, boxW, boxH);
+                        Rectangle bounds = new Rectangle(screenPos.X - anchorX, screenPos.Y - anchorY, boxW, boxH);
 
                         DesktopIconState item = new DesktopIconState();
                         item.Index = i;
@@ -932,45 +944,63 @@ namespace DesktopContainer
 
             if (applied)
             {
+                _lastAppliedSpacingX = -1;
+                _lastAppliedSpacingY = -1;
                 EnsureDesktopArrangementMode(disableSnapToGrid);
             }
 
             return applied;
         }
 
+        public void ApplyDesktopIconSpacing(int cellWidth, int cellHeight, bool forceApply)
+        {
+            if (!IsAvailable) return;
+            int cx = Math.Max(28, Math.Min(320, cellWidth));
+            int cy = Math.Max(32, Math.Min(320, cellHeight));
+
+            if (!forceApply && cx == _lastAppliedSpacingX && cy == _lastAppliedSpacingY)
+            {
+                int current = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                int curX = current & 0xFFFF;
+                int curY = (current >> 16) & 0xFFFF;
+                if (Math.Abs(curX - cx) <= 2 && Math.Abs(curY - cy) <= 2)
+                {
+                    return;
+                }
+            }
+
+            _lastAppliedSpacingX = cx;
+            _lastAppliedSpacingY = cy;
+            Win32.SendMessage(_hListView, Win32.LVM_SETICONSPACING, IntPtr.Zero, Win32.MakePointLParam(cx, cy));
+        }
+
         public IconMetrics MeasureIconMetrics(IList<DesktopIconState> currentIcons)
         {
-            IconMetrics metrics = new IconMetrics();
-            metrics.CellWidth = 86;
-            metrics.CellHeight = 96;
-            metrics.AnchorOffsetX = 14;
-            metrics.AnchorOffsetY = 4;
+            return MeasureIconMetrics(currentIcons, 0, 100, false);
+        }
+
+        public IconMetrics MeasureIconMetrics(IList<DesktopIconState> currentIcons, int configuredIconSizePx, int spacingPercent, bool forceApplyListViewSpacing)
+        {
+            int effectiveLogicalSize = configuredIconSizePx;
+            if (effectiveLogicalSize <= 0)
+            {
+                int liveSize;
+                if (IsAvailable && TryGetDesktopIconSize(out liveSize))
+                {
+                    effectiveLogicalSize = liveSize;
+                }
+                else
+                {
+                    effectiveLogicalSize = 48;
+                }
+            }
+
+            double dpiScale = IsAvailable ? Win32.GetDpiScaleForWindow(_hListView) : 1.0;
+            IconMetrics metrics = ContainerLayout.ComputeProportionalIconMetrics(effectiveLogicalSize, dpiScale, spacingPercent);
 
             if (IsAvailable)
             {
-                int spacing = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
-                int sx = spacing & 0xFFFF;
-                int sy = (spacing >> 16) & 0xFFFF;
-                if (sx >= 36 && sx <= 300) metrics.CellWidth = sx;
-                if (sy >= 36 && sy <= 300) metrics.CellHeight = sy;
-            }
-
-            if (currentIcons != null && currentIcons.Count > 0)
-            {
-                DesktopIconState sample = currentIcons[0];
-                if (sample.Bounds.Width > 0 && sample.Bounds.Height > 0)
-                {
-                    metrics.AnchorOffsetX = Math.Max(0, sample.X - sample.Bounds.Left);
-                    metrics.AnchorOffsetY = Math.Max(0, sample.Y - sample.Bounds.Top);
-                    if (sample.Bounds.Width + 10 > metrics.CellWidth)
-                    {
-                        metrics.CellWidth = Math.Min(300, sample.Bounds.Width + 10);
-                    }
-                    if (sample.Bounds.Height + 8 > metrics.CellHeight)
-                    {
-                        metrics.CellHeight = Math.Min(300, sample.Bounds.Height + 8);
-                    }
-                }
+                ApplyDesktopIconSpacing(metrics.CellWidth, metrics.CellHeight, forceApplyListViewSpacing);
             }
 
             return metrics;
