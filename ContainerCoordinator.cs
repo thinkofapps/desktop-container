@@ -1277,6 +1277,7 @@ namespace DesktopContainer
             bool origAutoExpand = _config.AutoExpandContainers;
             bool origLock = _config.LockLayout;
             bool origAutoDisableGrid = _config.AutoDisableSnapToGrid;
+            bool origStartOnWindowsLogin = _config.StartOnWindowsLogin;
 
             using (SettingsDialog dlg = new SettingsDialog(_config, origLiveIconSize))
             {
@@ -1290,7 +1291,7 @@ namespace DesktopContainer
 
                     if (dlg.ShowDialog() == DialogResult.OK)
                     {
-                        ApplyGlobalSettingsFromDialog(dlg, true, origLiveIconSize);
+                        ApplyGlobalSettingsFromDialog(dlg, true, origLiveIconSize, true, origStartOnWindowsLogin);
                     }
                     else
                     {
@@ -1313,6 +1314,7 @@ namespace DesktopContainer
                         _config.AutoExpandContainers = origAutoExpand;
                         _config.LockLayout = origLock;
                         _config.AutoDisableSnapToGrid = origAutoDisableGrid;
+                        _config.StartOnWindowsLogin = origStartOnWindowsLogin;
 
                         if (iconSizeChanged && _desktop.IsAvailable)
                         {
@@ -1348,12 +1350,21 @@ namespace DesktopContainer
 
         internal void ApplyGlobalSettingsFromDialog(SettingsDialog dlg, bool saveToDisk, int fallbackLiveIconSize)
         {
+            ApplyGlobalSettingsFromDialog(dlg, saveToDisk, fallbackLiveIconSize, false, false);
+        }
+
+        private void ApplyGlobalSettingsFromDialog(
+            SettingsDialog dlg,
+            bool saveToDisk,
+            int fallbackLiveIconSize,
+            bool syncStartupRegistration,
+            bool originalStartOnWindowsLogin)
+        {
             if (dlg == null) return;
 
             bool prevAutoExpand = _config.AutoExpandContainers;
             bool prevAutoDisableGrid = _config.AutoDisableSnapToGrid;
             int prevIconSize = _config.DesktopIconSize;
-
             dlg.ApplyValuesTo(_config);
 
             bool iconSizeChanged = (_config.DesktopIconSize != prevIconSize);
@@ -1383,6 +1394,22 @@ namespace DesktopContainer
 
             if (saveToDisk)
             {
+                if (syncStartupRegistration)
+                {
+                    try
+                    {
+                        StartupRegistration.SetEnabled(_config.StartOnWindowsLogin, _configPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        _config.StartOnWindowsLogin = originalStartOnWindowsLogin;
+                        MessageBox.Show(
+                            "Could not update the Windows sign-in startup setting.\r\n\r\n" + ex.Message,
+                            "Desktop Container",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Error);
+                    }
+                }
                 ConfigStore.Save(_configPath, _config);
             }
         }

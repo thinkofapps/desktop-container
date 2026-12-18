@@ -139,6 +139,9 @@ namespace DesktopContainer
         [DataMember(Order = 19)]
         public int DesktopIconSize { get; set; }
 
+        [DataMember(Order = 20)]
+        public bool StartOnWindowsLogin { get; set; }
+
         public AppConfig()
         {
             ApplyDefaults();
@@ -169,6 +172,7 @@ namespace DesktopContainer
             CustomTitleBarArgb = defTheme.TitleBarArgb;
             CustomBorderArgb = defTheme.BorderArgb;
             DesktopIconSize = 0; // 0 = keep current Windows desktop icon size
+            StartOnWindowsLogin = false;
             IconPadding = 12;
             Containers = new List<ContainerModel>();
             KnownIcons = new Dictionary<string, SavedPoint>(StringComparer.OrdinalIgnoreCase);
