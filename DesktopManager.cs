@@ -655,10 +655,11 @@ namespace DesktopContainer
 
                 double dpiScale = Win32.GetDpiScaleForWindow(_hListView);
                 IconMetrics propMetrics = ContainerLayout.ComputeProportionalIconMetrics(effectiveLogicalSize, dpiScale, spacingPercent);
-                int boxW = Math.Max(24, propMetrics.CellWidth - 4);
-                int boxH = Math.Max(28, propMetrics.CellHeight - 4);
-                int anchorX = propMetrics.AnchorOffsetX;
-                int anchorY = propMetrics.AnchorOffsetY;
+                int excessInsetX;
+                int insetY;
+                MeasureLiveListViewIconInsets(propMetrics, dpiScale, out excessInsetX, out insetY);
+                int cellBoxW = Math.Max(28, propMetrics.CellWidth);
+                int boxH = Math.Max(32, propMetrics.CellHeight - 4);
 
                 List<DesktopIconState> rawItems = new List<DesktopIconState>(count);
                 Dictionary<string, int> labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -685,7 +686,7 @@ namespace DesktopContainer
                         Win32.POINT screenPos = pos;
                         Win32.ClientToScreen(_hListView, ref screenPos);
 
-                        Rectangle bounds = new Rectangle(screenPos.X - anchorX, screenPos.Y - anchorY, boxW, boxH);
+                        Rectangle bounds = new Rectangle(screenPos.X + excessInsetX, screenPos.Y + insetY, cellBoxW, boxH);
 
                         DesktopIconState item = new DesktopIconState();
                         item.Index = i;
@@ -1001,9 +1002,32 @@ namespace DesktopContainer
             if (IsAvailable)
             {
                 ApplyDesktopIconSpacing(metrics.CellWidth, metrics.CellHeight, forceApplyListViewSpacing);
+                int insetX;
+                int insetY;
+                MeasureLiveListViewIconInsets(metrics, dpiScale, out insetX, out insetY);
+                metrics.ListViewInsetX = insetX;
+                metrics.ListViewInsetY = insetY;
             }
 
             return metrics;
+        }
+
+        private void MeasureLiveListViewIconInsets(IconMetrics propMetrics, double dpiScale, out int insetX, out int insetY)
+        {
+            int targetCellW = Math.Max(28, propMetrics.CellWidth);
+            int actualSpacingX = targetCellW;
+            if (IsAvailable)
+            {
+                int rawSpacing = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
+                int sx = rawSpacing & 0xFFFF;
+                if (sx > targetCellW && sx <= 400)
+                {
+                    actualSpacingX = sx;
+                }
+            }
+            // Only subtract excess Explorer cell width beyond our proportional cellW, preserving the icon's own label/hover-box margin
+            insetX = Math.Max(0, (actualSpacingX - targetCellW) / 2);
+            insetY = 0;
         }
 
         public void Dispose()

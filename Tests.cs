@@ -149,6 +149,35 @@ namespace DesktopContainer.Tests
             Dictionary<string, Point> narrowSlots = ContainerLayout.ComputeContainerIconSlots(c, metrics, 12);
             AssertTrue(narrowSlots["B.txt"].Y > narrowSlots["A.txt"].Y, "Narrow container wraps 2nd icon to next row");
             AssertEqual(narrowSlots["A.txt"].X, narrowSlots["B.txt"].X, "Single-column slots align vertically");
+
+            // Top-left anchoring invariance: changing container width or SysListView32 internal inset never shifts visual top-left icon gap
+            AssertEqual(wideSlots["A.txt"].X, narrowSlots["A.txt"].X, "First icon X stays anchored to top-left regardless of container width");
+            AssertEqual(wideSlots["A.txt"].Y, narrowSlots["A.txt"].Y, "First icon Y stays anchored to top-left regardless of container width");
+
+            int[] testWidths = new int[] { 180, 237, 319, 480 };
+            int[] testIconSizes = new int[] { 24, 32, 48, 96 };
+            for (int si = 0; si < testIconSizes.Length; si++)
+            {
+                int sz = testIconSizes[si];
+                int padForSize = ContainerLayout.ComputeEffectiveIconPadding(12, sz, 100);
+                int expectedLeftCellMargin = ContainerLayout.ComputeLeftCellMargin(padForSize);
+                IconMetrics mWithWideExplorerCell = ContainerLayout.ComputeProportionalIconMetrics(sz, 1.0, 100);
+                mWithWideExplorerCell.ListViewInsetX = Math.Max(0, (112 - mWithWideExplorerCell.CellWidth) / 2); // Excess Explorer cell width beyond CellWidth
+                mWithWideExplorerCell.ListViewInsetY = 0;
+
+                for (int wi = 0; wi < testWidths.Length; wi++)
+                {
+                    c.Width = testWidths[wi];
+                    Dictionary<string, Point> anchored = ContainerLayout.ComputeContainerIconSlots(c, mWithWideExplorerCell, padForSize);
+                    int cellLeft = anchored["A.txt"].X + mWithWideExplorerCell.ListViewInsetX;
+                    int cellTop = anchored["A.txt"].Y + mWithWideExplorerCell.ListViewInsetY;
+                    int leftCellMargin = cellLeft - c.X;
+                    int topCellGap = cellTop - (c.Y + ContainerLayout.TitleBarHeight);
+                    AssertEqual(expectedLeftCellMargin, leftCellMargin, "Cell left margin stays anchored at top-left at size " + sz + " width " + c.Width);
+                    AssertTrue(cellLeft >= c.X + ContainerLayout.FrameBorderThickness + 4, "Icon cell & label clear the 6px container border cleanly");
+                    AssertEqual(padForSize, topCellGap, "Top cell gap matches exact pad at size " + sz + " width " + c.Width);
+                }
+            }
         }
 
         private static void TestIconSyncAndFallbackRouting()
