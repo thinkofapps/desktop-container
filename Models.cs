@@ -145,6 +145,9 @@ namespace DesktopContainer
         [DataMember(Order = 21)]
         public int IconSpacingPercent { get; set; }
 
+        [DataMember(Order = 22)]
+        public Dictionary<string, string> PreferredMonitorBySetup { get; set; }
+
         public AppConfig()
         {
             ApplyDefaults();
@@ -180,6 +183,7 @@ namespace DesktopContainer
             IconPadding = 12;
             Containers = new List<ContainerModel>();
             KnownIcons = new Dictionary<string, SavedPoint>(StringComparer.OrdinalIgnoreCase);
+            PreferredMonitorBySetup = new Dictionary<string, string>();
         }
 
         public ContainerTheme GetTheme()

@@ -22,6 +22,7 @@ $sources = @(
     (Join-Path $root "WallpaperProvider.cs"),
     (Join-Path $root "DesktopManager.cs"),
     (Join-Path $root "LayoutEngine.cs"),
+    (Join-Path $root "MonitorLayout.cs"),
     (Join-Path $root "ContainerRenderer.cs"),
     (Join-Path $root "ContainerForm.cs"),
     (Join-Path $root "ContainerVeilForm.cs"),

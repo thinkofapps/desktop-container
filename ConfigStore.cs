@@ -153,6 +153,7 @@ namespace DesktopContainer
                 config.CustomBorderArgb = config.BorderArgb;
             }
             if (config.Containers == null) config.Containers = new List<ContainerModel>();
+            if (config.PreferredMonitorBySetup == null) config.PreferredMonitorBySetup = new Dictionary<string, string>();
             if (config.KnownIcons == null)
             {
                 config.KnownIcons = new Dictionary<string, SavedPoint>(StringComparer.OrdinalIgnoreCase);

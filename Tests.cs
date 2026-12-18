@@ -42,6 +42,7 @@ namespace DesktopContainer.Tests
         private static int Main()
         {
             TestConfigPersistenceAndRecovery();
+            TestMonitorPreferenceAndPlacement();
             TestHitTestingAndResize();
             TestIconSlotLayoutAndReflow();
             TestIconSyncAndFallbackRouting();
@@ -76,6 +77,8 @@ namespace DesktopContainer.Tests
                 cfg.Containers.Add(c2);
                 cfg.Containers.Add(c3);
                 cfg.KnownIcons["Code.lnk"] = new SavedPoint(-1760, 100);
+                cfg.PreferredMonitorBySetup["HOME|LAPTOP"] = "home";
+                cfg.PreferredMonitorBySetup["LAPTOP|OFFICE"] = "office";
 
                 ConfigStore.Save(cfgPath, cfg);
                 AssertTrue(File.Exists(cfgPath), "Config file created");
@@ -87,6 +90,8 @@ namespace DesktopContainer.Tests
                 AssertTrue(loaded.Containers[1].IsFallback && !loaded.Containers[2].IsFallback, "Only single fallback preserved");
                 AssertTrue(loaded.Containers[1].Id != loaded.Containers[2].Id, "Duplicate container ID regenerated");
                 AssertEqual(-1760, loaded.KnownIcons["code.lnk"].X, "Case-insensitive KnownIcons lookup works");
+                AssertEqual("home", loaded.PreferredMonitorBySetup["HOME|LAPTOP"], "Home monitor choice persists");
+                AssertEqual("office", loaded.PreferredMonitorBySetup["LAPTOP|OFFICE"], "Office monitor choice persists");
 
                 // Save second version so .bak exists, then corrupt primary file
                 cfg.Containers[0].Title = "UpdatedWork";
@@ -100,6 +105,50 @@ namespace DesktopContainer.Tests
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        }
+
+        private static void TestMonitorPreferenceAndPlacement()
+        {
+            DesktopMonitor laptop = new DesktopMonitor("laptop", "Laptop", new Rectangle(0, 0, 1280, 720), true);
+            DesktopMonitor home = new DesktopMonitor("home", "Home", new Rectangle(-1600, -200, 1600, 880), false);
+            DesktopMonitor office = new DesktopMonitor("office", "Office", new Rectangle(0, -1080, 1920, 1040), false);
+            DesktopMonitor[] homeSetup = { laptop, home };
+            DesktopMonitor[] officeSetup = { laptop, office };
+            AppConfig config = new AppConfig();
+            config.PreferredMonitorBySetup[DesktopMonitor.GetSetupKey(homeSetup)] = home.Id;
+            config.PreferredMonitorBySetup[DesktopMonitor.GetSetupKey(officeSetup)] = laptop.Id;
+
+            AssertEqual(home, DesktopMonitor.GetPreferred(config, new[] { home, laptop }), "Display order does not affect the saved choice");
+            AssertEqual(laptop, DesktopMonitor.GetPreferred(config, officeSetup), "Office setup has an independent choice");
+            AssertEqual(null, DesktopMonitor.GetPreferred(config, new[] { laptop }), "A setup without a choice does not use a disconnected monitor");
+
+            ContainerModel first = new ContainerModel { X = 32, Y = 48, Width = 320, Height = 220 };
+            ContainerModel second = new ContainerModel { X = 400, Y = 50, Width = 320, Height = 220 };
+            first.Icons.Add("Managed");
+            config.Containers.Add(first);
+            config.Containers.Add(second);
+            AssertTrue(DesktopMonitor.TryMoveContainers(config.Containers, homeSetup, home.WorkArea), "Containers fit on the left display");
+            AssertEqual(new Rectangle(-1568, -152, 320, 220), first.Bounds, "Move preserves the monitor-relative offset with negative coordinates");
+            AssertEqual(new Rectangle(-1200, -150, 320, 220), second.Bounds, "Move preserves spacing between containers");
+            AssertTrue(!DesktopMonitor.TryMoveContainers(config.Containers, homeSetup, new Rectangle(0, 0, 320, 220)),
+                "Move fails if the monitor only has room for one container");
+            AssertEqual(new Rectangle(-1568, -152, 320, 220), first.Bounds, "Failed move does not partially relocate containers");
+            AssertTrue(DesktopMonitor.TryMoveContainers(config.Containers, homeSetup, laptop.WorkArea), "Saved setup can switch back to laptop");
+
+            config.Containers[1].IsFallback = true;
+            config.KnownIcons["Loose"] = new SavedPoint(900, 500);
+            List<DesktopIconState> icons = new List<DesktopIconState>
+            {
+                new DesktopIconState { Index = 0, Key = "Managed", X = 100, Y = 300 },
+                new DesktopIconState { Index = 1, Key = "Loose", X = 900, Y = 400 },
+                new DesktopIconState { Index = 2, Key = "UnseenLoose", X = 900, Y = 300 }
+            };
+            IconMetrics metrics = ContainerLayout.ComputeProportionalIconMetrics(48, 1.0, 100);
+            SyncPlan plan = new IconSyncTracker().Reconcile(config, icons, metrics, true, null, false);
+            AssertEqual(1, plan.IconMoves.Count, "Monitor switch only moves managed icons");
+            AssertTrue(first.Bounds.Contains(plan.IconMoves[0]), "Managed icon targets the relocated container");
+            AssertEqual(400, config.KnownIcons["Loose"].Y, "Monitor switch keeps the current loose icon position");
+            AssertEqual(0, second.Icons.Count, "Monitor switch does not collect unseen loose icons");
         }
 
         private static void TestHitTestingAndResize()
@@ -785,6 +834,7 @@ namespace DesktopContainer.Tests
 
                     // Tray menu has single "Settings" menu item and "About" menu item
                     AssertTrue(MenuContainsPrefix(trayMenu, "Settings"), "Tray menu contains single Settings entry");
+                    AssertTrue(MenuContainsPrefix(trayMenu, "Container Monitor"), "Tray menu includes the monitor selector");
                     AssertTrue(MenuContainsPrefix(trayMenu, "About"), "Tray menu contains About entry");
                     AssertTrue(!MenuContainsPrefix(trayMenu, "Appearance Theme"), "Tray menu excludes individual Appearance Theme submenu");
 
