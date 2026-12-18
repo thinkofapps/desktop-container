@@ -46,6 +46,7 @@ namespace DesktopContainer.Tests
             TestHitTestingAndResize();
             TestIconSlotLayoutAndReflow();
             TestIconSyncAndFallbackRouting();
+            TestDesktopIconSnapshotAndIdentity();
             TestRendererAndTrayIcon();
             TestWin32StructLayouts();
             TestScrollableOffscreenHiding();
@@ -98,13 +99,81 @@ namespace DesktopContainer.Tests
                 ConfigStore.Save(cfgPath, cfg);
                 File.WriteAllText(cfgPath, "{corrupted json!!!");
 
-                AppConfig recovered = ConfigStore.Load(cfgPath);
+                string warning;
+                AppConfig recovered = ConfigStore.Load(cfgPath, out warning);
                 AssertEqual("Work", recovered.Containers[0].Title, "Backup recovery restores previous valid config");
+                AssertTrue(!string.IsNullOrEmpty(warning), "Backup recovery is reported");
+                byte[] backup = File.ReadAllBytes(cfgPath + ".bak");
+                ConfigStore.Save(cfgPath, recovered);
+                AssertEqual(Convert.ToBase64String(backup), Convert.ToBase64String(File.ReadAllBytes(cfgPath + ".bak")),
+                    "Saving after recovery does not replace the good backup with corrupt data");
+
+                File.WriteAllText(cfgPath, string.Empty);
+                recovered = ConfigStore.Load(cfgPath, out warning);
+                AssertEqual("Work", recovered.Containers[0].Title, "Empty primary falls back to backup");
+                File.Delete(cfgPath);
+                recovered = ConfigStore.Load(cfgPath, out warning);
+                AssertEqual("Work", recovered.Containers[0].Title, "Missing primary falls back to backup");
+
+                File.WriteAllText(cfgPath + ".bak", "broken backup");
+                recovered = ConfigStore.Load(cfgPath, out warning);
+                AssertTrue(!string.IsNullOrEmpty(warning), "Unreadable backup with missing primary is reported");
+                File.Delete(cfgPath + ".bak");
+                ConfigStore.Load(cfgPath, out warning);
+                AssertEqual(null, warning, "First run with no configuration does not show a recovery warning");
             }
             finally
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        }
+
+        private static void TestDesktopIconSnapshotAndIdentity()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "DesktopContainer-" + Guid.NewGuid().ToString("N"));
+            string renamed = path + ".renamed";
+            try
+            {
+                File.WriteAllText(path, string.Empty);
+                string key;
+                AssertTrue(DesktopManager.TryGetFileIconKey(path, out key), "A local file has a stable icon identity");
+                File.Move(path, renamed);
+                string renamedKey;
+                AssertTrue(DesktopManager.TryGetFileIconKey(renamed, out renamedKey), "Renamed file still has an identity");
+                AssertEqual(key, renamedKey, "Renaming a desktop file does not change its icon key");
+            }
+            finally
+            {
+                File.Delete(path);
+                File.Delete(renamed);
+            }
+
+            var icons = new List<DesktopIconState>
+            {
+                new DesktopIconState { Key = "file:editor", Label = "Editor" },
+                new DesktopIconState { Key = "file:tool1", Label = "Tool", ShellParsingName = @"C:\A\Tool.lnk" },
+                new DesktopIconState { Key = "file:tool2", Label = "Tool", ShellParsingName = @"C:\B\Tool.lnk" }
+            };
+            AssertTrue(!DesktopManager.TryFinalizeIconSnapshot(icons, 4), "Partial enumeration cannot be used for sync");
+            AssertTrue(DesktopManager.TryFinalizeIconSnapshot(icons, 3), "Duplicate labels are valid with distinct identities");
+            AssertTrue(DesktopManager.TryFinalizeIconSnapshot(new List<DesktopIconState>(), 0),
+                "A successful empty enumeration is not a failed read");
+
+            AppConfig config = new AppConfig();
+            var container = new ContainerModel();
+            container.Icons.AddRange(new[] { "Tool#1", "Editor", "Tool#2" });
+            config.Containers.Add(container);
+            config.KnownIcons["Editor"] = new SavedPoint(12, 34);
+            AssertTrue(IconSyncTracker.MigrateLegacyIconKeys(config, icons), "Unambiguous legacy assignment migrates");
+            AssertEqual("Tool#1,file:editor,Tool#2", string.Join(",", container.Icons),
+                "Migration preserves order and does not guess legacy duplicate assignments");
+            AssertEqual(12, config.KnownIcons["file:editor"].X, "Migration keeps the saved position");
+            AssertTrue(!config.KnownIcons.ContainsKey("Editor"), "Legacy position is replaced, not duplicated");
+            AssertTrue(!IconSyncTracker.MigrateLegacyIconKeys(config, icons), "Migration is idempotent");
+
+            icons[1].Key = icons[2].Key;
+            AssertTrue(DesktopManager.TryFinalizeIconSnapshot(icons, 3), "Hard links use distinct Shell parsing names");
+            AssertTrue(icons[1].Key != icons[2].Key, "Hard links cannot share a persisted icon key");
         }
 
         private static void TestMonitorPreferenceAndPlacement()
@@ -815,9 +884,10 @@ namespace DesktopContainer.Tests
         private static void TestContainerVsGlobalMenus()
         {
             string tempPath = Path.Combine(Path.GetTempPath(), "menu_test_" + Guid.NewGuid().ToString("N") + ".json");
+            string saveWarning = null;
             try
             {
-                using (ContainerCoordinator coord = new ContainerCoordinator(tempPath))
+                using (ContainerCoordinator coord = new ContainerCoordinator(tempPath, warning => saveWarning = warning))
                 using (ContextMenuStrip containerMenu = coord.BuildContainerContextMenu(0))
                 using (ContextMenuStrip trayMenu = new ContextMenuStrip())
                 {
@@ -1060,6 +1130,16 @@ namespace DesktopContainer.Tests
                     Point outsideMenuPt = new Point(liveTrayMenu.Bounds.Right + 300, liveTrayMenu.Bounds.Bottom + 300);
                     AssertTrue(coord.TryDismissActiveMenuOnOutsideClick(outsideMenuPt), "Clicking outside open menu dismisses it");
                     AssertTrue(!liveTrayMenu.Visible, "Menu closes immediately when user clicks outside");
+
+                    var messageWindow = (NativeWindow)typeof(ContainerCoordinator)
+                        .GetField("_msgWindow", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(coord);
+                    using (FileStream lockedConfig = File.Open(tempPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        coord.Dispose();
+                    }
+                    AssertTrue(saveWarning != null && saveWarning.Contains("Could not save your layout"),
+                        "A failed shutdown save is reported");
+                    AssertEqual(IntPtr.Zero, messageWindow.Handle, "A failed shutdown save still releases the native message window");
                 }
             }
             finally

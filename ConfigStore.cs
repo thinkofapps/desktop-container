@@ -2,9 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security;
 using System.Text;
 using System.Windows.Forms;
+using System.Xml;
 
 namespace DesktopContainer
 {
@@ -17,56 +20,67 @@ namespace DesktopContainer
 
         public static AppConfig Load(string filePath)
         {
-            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+            string warning;
+            AppConfig config = Load(filePath, out warning);
+            if (warning != null) System.Diagnostics.Trace.TraceWarning("{0}", warning);
+            return config;
+        }
+
+        internal static AppConfig Load(string filePath, out string warning)
+        {
+            warning = null;
+            if (string.IsNullOrEmpty(filePath)) return CreateDefaultConfig();
+
+            AppConfig config;
+            Exception primaryError;
+            if (TryReadConfig(filePath, out config, out primaryError)) return config;
+
+            Exception backupError;
+            if (TryReadConfig(filePath + ".bak", out config, out backupError))
             {
-                return CreateDefaultConfig();
+                warning = "The main configuration could not be read. The backup was loaded instead.\n\n" + primaryError.Message;
+                return config;
             }
 
+            if (!IsMissing(primaryError) || !IsMissing(backupError))
+            {
+                warning = "Neither the main configuration nor its backup could be read. Default settings were loaded.\n\n" +
+                    primaryError.Message + "\n" + backupError.Message;
+            }
+            return CreateDefaultConfig();
+        }
+
+        private static bool IsMissing(Exception error)
+        {
+            return error is FileNotFoundException || error is DirectoryNotFoundException;
+        }
+
+        private static bool TryReadConfig(string filePath, out AppConfig config, out Exception error)
+        {
+            config = null;
             try
             {
-                byte[] bytes = File.ReadAllBytes(filePath);
-                if (bytes.Length == 0)
+                using (FileStream stream = File.OpenRead(filePath))
                 {
-                    return CreateDefaultConfig();
-                }
-
-                DataContractJsonSerializer serializer = CreateSerializer();
-                using (MemoryStream ms = new MemoryStream(bytes))
-                {
-                    AppConfig loaded = serializer.ReadObject(ms) as AppConfig;
+                    if (stream.Length == 0) throw new InvalidDataException("The configuration file is empty: " + filePath);
+                    AppConfig loaded = CreateSerializer().ReadObject(stream) as AppConfig;
                     if (loaded == null)
                     {
-                        return CreateDefaultConfig();
+                        throw new InvalidDataException("The configuration does not contain a layout: " + filePath);
                     }
                     NormalizeConfig(loaded);
-                    return loaded;
+                    config = loaded;
                 }
+                error = null;
+                return true;
             }
-            catch
-            {
-                string backupPath = filePath + ".bak";
-                if (File.Exists(backupPath))
-                {
-                    try
-                    {
-                        byte[] bakBytes = File.ReadAllBytes(backupPath);
-                        DataContractJsonSerializer serializer = CreateSerializer();
-                        using (MemoryStream ms = new MemoryStream(bakBytes))
-                        {
-                            AppConfig recovered = serializer.ReadObject(ms) as AppConfig;
-                            if (recovered != null)
-                            {
-                                NormalizeConfig(recovered);
-                                return recovered;
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-                return CreateDefaultConfig();
-            }
+            catch (InvalidDataException ex) { error = ex; }
+            catch (SerializationException ex) { error = ex; }
+            catch (XmlException ex) { error = ex; }
+            catch (IOException ex) { error = ex; }
+            catch (UnauthorizedAccessException ex) { error = ex; }
+            catch (SecurityException ex) { error = ex; }
+            return false;
         }
 
         public static void Save(string filePath, AppConfig config)
@@ -88,6 +102,16 @@ namespace DesktopContainer
             string tempPath = filePath + ".tmp";
             string backupPath = filePath + ".bak";
 
+            AppConfig previous;
+            Exception readError;
+            bool primaryIsValid = TryReadConfig(filePath, out previous, out readError);
+            bool primaryIsMissing = IsMissing(readError);
+            if (!primaryIsValid && !primaryIsMissing &&
+                !(readError is InvalidDataException || readError is SerializationException || readError is XmlException))
+            {
+                throw new IOException("Cannot safely replace the current configuration: " + filePath, readError);
+            }
+
             using (MemoryStream ms = new MemoryStream())
             {
                 using (var writer = JsonReaderWriterFactory.CreateJsonWriter(ms, Encoding.UTF8, true, true, "  "))
@@ -98,9 +122,9 @@ namespace DesktopContainer
                 File.WriteAllBytes(tempPath, ms.ToArray());
             }
 
-            if (File.Exists(filePath))
+            if (!primaryIsMissing)
             {
-                File.Replace(tempPath, filePath, backupPath, true);
+                File.Replace(tempPath, filePath, primaryIsValid ? backupPath : null, true);
             }
             else
             {
@@ -153,6 +177,7 @@ namespace DesktopContainer
                 config.CustomBorderArgb = config.BorderArgb;
             }
             if (config.Containers == null) config.Containers = new List<ContainerModel>();
+            config.Containers.RemoveAll(delegate(ContainerModel c) { return c == null; });
             if (config.PreferredMonitorBySetup == null) config.PreferredMonitorBySetup = new Dictionary<string, string>();
             if (config.KnownIcons == null)
             {

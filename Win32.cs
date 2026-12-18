@@ -188,6 +188,26 @@ namespace DesktopContainer
         public const uint SVGIO_ALLVIEW = 0x00000002;
         public const uint SVSI_POSITIONITEM = 0x00000080;
         public const uint SIGDN_NORMALDISPLAY = 0x00000000;
+        internal const uint SIGDN_DESKTOPABSOLUTEPARSING = 0x80028000;
+        internal const uint SIGDN_FILESYSPATH = 0x80058000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct FILE_ID_INFO
+        {
+            public ulong VolumeSerialNumber;
+            public ulong FileIdLow;
+            public ulong FileIdHigh;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(
+            string path, uint access, uint shareMode, IntPtr securityAttributes,
+            uint creationDisposition, uint flagsAndAttributes, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetFileInformationByHandleEx(
+            Microsoft.Win32.SafeHandles.SafeFileHandle file, int infoClass, out FILE_ID_INFO info, uint size);
 
         // Region combine modes
         public const int RGN_OR = 2;
