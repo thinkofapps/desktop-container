@@ -173,11 +173,13 @@ namespace DesktopContainer
         public const int LVM_FIRST = 0x1000;
         public const int LVM_GETITEMCOUNT = LVM_FIRST + 4;
         public const int LVM_SETITEMPOSITION = LVM_FIRST + 15;
+        public const int LVM_GETITEMSTATE = LVM_FIRST + 44;
         public const int LVM_GETITEMSPACING = LVM_FIRST + 51;
         public const int LVM_SETICONSPACING = LVM_FIRST + 53;
         public const int LVM_SETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 54;
         public const int LVM_GETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 55;
 
+        public const int LVIS_SELECTED = 0x0002;
         public const int LVS_AUTOARRANGE = 0x0100;
         public const int LVS_EX_SNAPTOGRID = 0x00080000;
 

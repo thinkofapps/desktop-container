@@ -202,6 +202,8 @@ namespace DesktopContainer
         public int X { get; set; }
         public int Y { get; set; }
         public Rectangle Bounds { get; set; }
+        public bool IsSelected { get; set; }
+        public bool HasSelectionState { get; set; }
 
         public Point Center
         {

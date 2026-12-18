@@ -42,6 +42,12 @@ namespace DesktopContainer
         private int _lastDragIconSyncTick;
         private bool _wasLeftMouseDown;
         private MouseButtons _prevMouseButtons;
+        private Point _lastIdleCursorPt;
+        private bool _hasLastIdleCursorPt;
+        private Point _mouseDragDownPt;
+        private Point _recentUserDropScreenPt;
+        private int _recentUserDropUntilTick;
+        private bool _hasRecentUserDrop;
 
         private int _wallpaperPollCounter;
         private bool _notifiedOffscreenFallback;
@@ -381,8 +387,19 @@ namespace DesktopContainer
             }
 
             bool leftDown = (nowButtons & MouseButtons.Left) != 0;
-            if (_wasLeftMouseDown && !leftDown && !_isDragging && !_isContextMenuOpen)
+            Point curPt = Cursor.Position;
+            if (!leftDown && !_wasLeftMouseDown)
             {
+                _lastIdleCursorPt = curPt;
+                _hasLastIdleCursorPt = true;
+            }
+            else if (!_wasLeftMouseDown && leftDown)
+            {
+                _mouseDragDownPt = _hasLastIdleCursorPt ? _lastIdleCursorPt : curPt;
+            }
+            else if (_wasLeftMouseDown && !leftDown && !_isDragging && !_isContextMenuOpen)
+            {
+                RecordUserMouseRelease(curPt);
                 _postDropTimer.Stop();
                 _postDropTimer.Start();
             }
@@ -392,6 +409,29 @@ namespace DesktopContainer
             {
                 RefreshVeilHoverAtCurrentCursor();
             }
+        }
+
+        private void RecordUserMouseRelease(Point releasePt)
+        {
+            if (Math.Abs(releasePt.X - _mouseDragDownPt.X) > 4 || Math.Abs(releasePt.Y - _mouseDragDownPt.Y) > 4)
+            {
+                _recentUserDropScreenPt = releasePt;
+                _recentUserDropUntilTick = unchecked(Environment.TickCount + 1800);
+                _hasRecentUserDrop = true;
+            }
+            _lastIdleCursorPt = releasePt;
+            _hasLastIdleCursorPt = true;
+        }
+
+        private Point? GetActiveRecentUserDropPoint()
+        {
+            if (!_hasRecentUserDrop) return null;
+            if (unchecked(_recentUserDropUntilTick - Environment.TickCount) > 0)
+            {
+                return _recentUserDropScreenPt;
+            }
+            _hasRecentUserDrop = false;
+            return null;
         }
 
         public static bool IsPointInsideMenuTree(ToolStripDropDown menu, Point screenPt)
@@ -795,6 +835,17 @@ namespace DesktopContainer
                 return;
             }
 
+            if (_wasLeftMouseDown || _postDropTimer.Enabled)
+            {
+                if (_wasLeftMouseDown && !_postDropTimer.Enabled)
+                {
+                    _wasLeftMouseDown = false;
+                    RecordUserMouseRelease(Cursor.Position);
+                    _postDropTimer.Start();
+                }
+                return;
+            }
+
             if (!_desktop.IsAvailable)
             {
                 if (_desktop.RefreshHandles())
@@ -892,6 +943,7 @@ namespace DesktopContainer
         {
             if (!_desktop.IsAvailable) return;
 
+            _desktop.EnsureArrangementFlagsIfNeeded(_config.AutoDisableSnapToGrid);
             List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
             UpdateCachedIconIndices(icons);
             _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, forceListViewSpacing);
@@ -902,7 +954,8 @@ namespace DesktopContainer
                 oldCounts[_config.Containers[i].Id] = _config.Containers[i].Icons.Count;
             }
 
-            SyncPlan plan = _syncTracker.Reconcile(_config, icons, _lastMetrics, forceRepositionAll);
+            Point? recentDropPt = forceRepositionAll ? null : GetActiveRecentUserDropPoint();
+            SyncPlan plan = _syncTracker.Reconcile(_config, icons, _lastMetrics, forceRepositionAll, recentDropPt);
 
             if (plan.IconMoves.Count > 0)
             {

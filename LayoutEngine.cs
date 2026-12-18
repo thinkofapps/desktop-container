@@ -1135,6 +1135,84 @@ namespace DesktopContainer
             return ComputeContainerIconSlots(container, metrics, padding, false);
         }
 
+        public static int ComputeDropInsertIndex(
+            ContainerModel container,
+            Point droppedIconPos,
+            int currentIndexInContainer,
+            IconMetrics metrics,
+            int padding,
+            bool autoExpand)
+        {
+            if (container == null || container.Icons == null || container.Icons.Count == 0)
+            {
+                return 0;
+            }
+
+            int count = container.Icons.Count;
+            bool alreadyInContainer = currentIndexInContainer >= 0 && currentIndexInContainer < count;
+            if (alreadyInContainer && count <= 1)
+            {
+                return 0;
+            }
+
+            int pad = Math.Max(4, padding);
+            ContainerGridInfo grid = ComputeContainerGridInfo(container, metrics, pad, autoExpand);
+            int cols = Math.Max(1, grid.Columns);
+            int leftMargin = ComputeLeftCellMargin(pad);
+            int cellW = Math.Max(28, metrics.CellWidth);
+            int cellH = Math.Max(32, metrics.CellHeight);
+
+            int startX = container.X + leftMargin - metrics.ListViewInsetX;
+            int startY = container.Y + TitleBarHeight + pad - metrics.ListViewInsetY;
+
+            double u = (droppedIconPos.X - startX) / (double)cellW;
+            double v = (droppedIconPos.Y - startY) / (double)cellH;
+
+            int visRow = (int)Math.Floor(v + 0.5);
+            if (visRow < 0)
+            {
+                visRow = 0;
+            }
+            else if (grid.HasOverflow && visRow >= grid.VisibleRows)
+            {
+                visRow = Math.Max(0, grid.VisibleRows - 1);
+            }
+
+            int targetRow = grid.ClampedScrollRow + visRow;
+
+            if (!alreadyInContainer)
+            {
+                int insertCol = (int)Math.Floor(u + 0.55);
+                if (insertCol < 0) insertCol = 0;
+                if (insertCol > cols) insertCol = cols;
+                int rawInsert = targetRow * cols + insertCol;
+                return Math.Max(0, Math.Min(count, rawInsert));
+            }
+
+            int oldRow = currentIndexInContainer / cols;
+            int oldCol = currentIndexInContainer % cols;
+            bool isForward = (targetRow > oldRow) || (targetRow == oldRow && u > oldCol);
+
+            int maxAfterRemove = count - 1;
+            int rawIndex;
+            if (isForward)
+            {
+                int col = (int)Math.Floor(u + 0.45);
+                if (col < 0) col = 0;
+                if (col >= cols) col = cols - 1;
+                rawIndex = targetRow * cols + col;
+            }
+            else
+            {
+                int col = (int)Math.Floor(u + 0.55);
+                if (col < 0) col = 0;
+                if (col > cols) col = cols;
+                rawIndex = targetRow * cols + col;
+            }
+
+            return Math.Max(0, Math.Min(maxAfterRemove, rawIndex));
+        }
+
         public static ContainerModel FindContainerAtPoint(IList<ContainerModel> containers, Point screenPt)
         {
             if (containers == null) return null;
@@ -1190,10 +1268,35 @@ namespace DesktopContainer
 
     public class IconSyncTracker
     {
+        private struct PendingContainerDrop
+        {
+            public DesktopIconState Icon;
+            public ContainerModel TargetContainer;
+            public ContainerModel CurrentOwner;
+        }
+
+        private struct MovedKnownIcon
+        {
+            public DesktopIconState Icon;
+            public ContainerModel ContainerAtDrop;
+            public ContainerModel CurrentOwner;
+            public SavedPoint PreviousSaved;
+        }
+
         private readonly Dictionary<string, int> _missingPolls = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private const int MissingGracePolls = 2;
 
         public SyncPlan Reconcile(AppConfig config, IList<DesktopIconState> currentIcons, IconMetrics metrics, bool forceRepositionAll)
+        {
+            return Reconcile(config, currentIcons, metrics, forceRepositionAll, null);
+        }
+
+        public SyncPlan Reconcile(
+            AppConfig config,
+            IList<DesktopIconState> currentIcons,
+            IconMetrics metrics,
+            bool forceRepositionAll,
+            Point? recentDropScreenPt)
         {
             SyncPlan plan = new SyncPlan();
             if (config == null || currentIcons == null) return plan;
@@ -1259,6 +1362,9 @@ namespace DesktopContainer
             ContainerModel fallbackContainer = ContainerLayout.FindFallbackContainer(config.Containers);
             int effectiveIconSize = config.DesktopIconSize > 0 ? config.DesktopIconSize : metrics.LogicalIconSize;
             int effectivePad = ContainerLayout.ComputeEffectiveIconPadding(config.IconPadding, effectiveIconSize, config.IconSpacingPercent);
+            List<PendingContainerDrop> pendingDrops = new List<PendingContainerDrop>();
+            List<MovedKnownIcon> movedCandidates = new List<MovedKnownIcon>();
+            bool anyNewIconAdded = false;
 
             for (int i = 0; i < currentIcons.Count; i++)
             {
@@ -1274,10 +1380,18 @@ namespace DesktopContainer
 
                 if (!isKnown)
                 {
+                    anyNewIconAdded = true;
                     if (containerAtDrop != null)
                     {
-                        AddIconToContainer(assignedMap, icon.Key, containerAtDrop, plan);
-                        ScrollToShowLastIcon(containerAtDrop, metrics, effectivePad, config.AutoExpandContainers);
+                        int insertIdx = ContainerLayout.ComputeDropInsertIndex(
+                            containerAtDrop,
+                            new Point(icon.X, icon.Y),
+                            -1,
+                            metrics,
+                            effectivePad,
+                            config.AutoExpandContainers);
+                        InsertIconIntoContainerAt(assignedMap, icon.Key, containerAtDrop, insertIdx, plan);
+                        EnsureSlotRowVisible(containerAtDrop, insertIdx, metrics, effectivePad, config.AutoExpandContainers);
                         plan.ConfigChanged = true;
                     }
                     else if (fallbackContainer != null && !currentlyParked)
@@ -1297,36 +1411,39 @@ namespace DesktopContainer
                     bool wasParked = ContainerLayout.IsParkedPosition(previousSaved.X, previousSaved.Y);
                     int dx = Math.Abs(icon.X - previousSaved.X);
                     int dy = Math.Abs(icon.Y - previousSaved.Y);
-                    bool movedByUser = !wasParked && (dx > 6 || dy > 6);
+                    bool moved = !wasParked && (dx > 6 || dy > 6);
 
-                    if (movedByUser && !forceRepositionAll)
+                    if (moved && !forceRepositionAll)
                     {
                         ContainerModel currentOwner;
                         assignedMap.TryGetValue(icon.Key, out currentOwner);
 
-                        if (containerAtDrop != null)
-                        {
-                            if (currentOwner != containerAtDrop)
-                            {
-                                AddIconToContainer(assignedMap, icon.Key, containerAtDrop, plan);
-                                ScrollToShowLastIcon(containerAtDrop, metrics, effectivePad, config.AutoExpandContainers);
-                                plan.ConfigChanged = true;
-                            }
-                        }
-                        else
-                        {
-                            if (currentOwner != null)
-                            {
-                                currentOwner.Icons.Remove(icon.Key);
-                                assignedMap.Remove(icon.Key);
-                                plan.AffectedContainers.Add(currentOwner.Id);
-                                plan.ConfigChanged = true;
-                            }
-                            config.KnownIcons[icon.Key] = new SavedPoint(icon.X, icon.Y);
-                            plan.ConfigChanged = true;
-                        }
+                        MovedKnownIcon cand = new MovedKnownIcon();
+                        cand.Icon = icon;
+                        cand.ContainerAtDrop = containerAtDrop;
+                        cand.CurrentOwner = currentOwner;
+                        cand.PreviousSaved = previousSaved;
+                        movedCandidates.Add(cand);
                     }
                 }
+            }
+
+            if (movedCandidates.Count > 0)
+            {
+                ProcessMovedCandidates(
+                    config,
+                    movedCandidates,
+                    anyNewIconAdded,
+                    recentDropScreenPt,
+                    metrics,
+                    assignedMap,
+                    pendingDrops,
+                    plan);
+            }
+
+            if (pendingDrops.Count > 0)
+            {
+                ApplyPendingContainerDrops(pendingDrops, assignedMap, metrics, effectivePad, config.AutoExpandContainers, plan);
             }
 
             List<Rectangle> desktopAreas = ContainerLayout.GetDesktopAreasSafe();
@@ -1442,6 +1559,337 @@ namespace DesktopContainer
             if (c == null || autoExpand) return;
             ContainerGridInfo grid = ContainerLayout.ComputeContainerGridInfo(c, metrics, padding, false);
             c.ScrollRow = grid.MaxScrollRow;
+        }
+
+        private static void ProcessMovedCandidates(
+            AppConfig config,
+            List<MovedKnownIcon> movedCandidates,
+            bool anyNewIconAdded,
+            Point? recentDropScreenPt,
+            IconMetrics metrics,
+            Dictionary<string, ContainerModel> assignedMap,
+            List<PendingContainerDrop> pendingDrops,
+            SyncPlan plan)
+        {
+            bool hasSelectionInfo = false;
+            int selectedMovedCount = 0;
+            for (int i = 0; i < movedCandidates.Count; i++)
+            {
+                if (movedCandidates[i].Icon.HasSelectionState)
+                {
+                    hasSelectionInfo = true;
+                    if (movedCandidates[i].Icon.IsSelected)
+                    {
+                        selectedMovedCount++;
+                    }
+                }
+            }
+
+            int fallbackClosestDropIdx = -1;
+            if (!anyNewIconAdded && hasSelectionInfo && selectedMovedCount == 0 && recentDropScreenPt.HasValue)
+            {
+                Point dropPt = recentDropScreenPt.Value;
+                long maxAllowedDist = Math.Max(180, Math.Max(28, metrics.CellWidth) * 2);
+                long bestDistSq = maxAllowedDist * maxAllowedDist;
+                for (int i = 0; i < movedCandidates.Count; i++)
+                {
+                    Point c = movedCandidates[i].Icon.Center;
+                    long dx = (long)c.X - dropPt.X;
+                    long dy = (long)c.Y - dropPt.Y;
+                    long d2 = dx * dx + dy * dy;
+                    if (d2 <= bestDistSq)
+                    {
+                        bestDistSq = d2;
+                        fallbackClosestDropIdx = i;
+                    }
+                }
+            }
+
+            for (int i = 0; i < movedCandidates.Count; i++)
+            {
+                MovedKnownIcon m = movedCandidates[i];
+                bool isGenuineUserDrag;
+
+                if (anyNewIconAdded)
+                {
+                    // A brand-new icon appeared on the desktop in this poll; any existing icon displacement
+                    // was Windows Explorer making room for the new icon rather than a user drag.
+                    isGenuineUserDrag = false;
+                }
+                else if (hasSelectionInfo)
+                {
+                    if (selectedMovedCount > 0)
+                    {
+                        // Windows Explorer keeps user-dragged icon(s) selected; unselected moved icons are
+                        // innocent bystanders bumped by Explorer's collision-avoidance.
+                        isGenuineUserDrag = m.Icon.IsSelected;
+                    }
+                    else
+                    {
+                        isGenuineUserDrag = (i == fallbackClosestDropIdx);
+                    }
+                }
+                else
+                {
+                    isGenuineUserDrag = true;
+                }
+
+                if (isGenuineUserDrag)
+                {
+                    if (m.ContainerAtDrop != null)
+                    {
+                        PendingContainerDrop drop = new PendingContainerDrop();
+                        drop.Icon = m.Icon;
+                        drop.TargetContainer = m.ContainerAtDrop;
+                        drop.CurrentOwner = m.CurrentOwner;
+                        pendingDrops.Add(drop);
+                    }
+                    else
+                    {
+                        if (m.CurrentOwner != null)
+                        {
+                            RemoveIconIgnoreCase(m.CurrentOwner.Icons, m.Icon.Key);
+                            assignedMap.Remove(m.Icon.Key);
+                            plan.AffectedContainers.Add(m.CurrentOwner.Id);
+                            plan.ConfigChanged = true;
+                        }
+                        config.KnownIcons[m.Icon.Key] = new SavedPoint(m.Icon.X, m.Icon.Y);
+                        plan.ConfigChanged = true;
+                    }
+                }
+                else
+                {
+                    // Bystander icon displaced by Windows Explorer:
+                    // - If assigned to a container, leave its container membership & order untouched so the
+                    //   container slot computation immediately snaps it back into its container slot.
+                    // - If unassigned (loose desktop icon), snap it back if Explorer bumped it onto a container,
+                    //   or accept its nudged loose desktop coordinates if still on open desktop.
+                    if (m.CurrentOwner == null)
+                    {
+                        if (m.ContainerAtDrop != null && !ContainerLayout.IsParkedPosition(m.PreviousSaved.X, m.PreviousSaved.Y))
+                        {
+                            plan.IconMoves[m.Icon.Index] = new Point(m.PreviousSaved.X, m.PreviousSaved.Y);
+                        }
+                        else
+                        {
+                            config.KnownIcons[m.Icon.Key] = new SavedPoint(m.Icon.X, m.Icon.Y);
+                            plan.ConfigChanged = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void EnsureSlotRowVisible(ContainerModel c, int iconIndex, IconMetrics metrics, int padding, bool autoExpand)
+        {
+            if (c == null || autoExpand || iconIndex < 0) return;
+            ContainerGridInfo grid = ContainerLayout.ComputeContainerGridInfo(c, metrics, padding, false);
+            if (!grid.HasOverflow || grid.Columns <= 0) return;
+
+            int row = iconIndex / grid.Columns;
+            int scroll = grid.ClampedScrollRow;
+            if (row < scroll)
+            {
+                scroll = row;
+            }
+            else if (row >= scroll + grid.VisibleRows)
+            {
+                scroll = Math.Min(grid.MaxScrollRow, row - grid.VisibleRows + 1);
+            }
+            c.ScrollRow = scroll;
+        }
+
+        private static int FindIconIndexIgnoreCase(IList<string> list, string key)
+        {
+            if (list == null || string.IsNullOrEmpty(key)) return -1;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i], key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private static bool RemoveIconIgnoreCase(IList<string> list, string key)
+        {
+            int idx = FindIconIndexIgnoreCase(list, key);
+            if (idx >= 0)
+            {
+                list.RemoveAt(idx);
+                return true;
+            }
+            return false;
+        }
+
+        private static bool ListsEqualIgnoreCase(IList<string> a, IList<string> b)
+        {
+            if (a == null || b == null) return a == b;
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void InsertIconIntoContainerAt(
+            Dictionary<string, ContainerModel> assignedMap,
+            string key,
+            ContainerModel target,
+            int insertIndex,
+            SyncPlan plan)
+        {
+            ContainerModel oldOwner;
+            if (assignedMap.TryGetValue(key, out oldOwner) && oldOwner != null)
+            {
+                RemoveIconIgnoreCase(oldOwner.Icons, key);
+                plan.AffectedContainers.Add(oldOwner.Id);
+            }
+            RemoveIconIgnoreCase(target.Icons, key);
+            int clamped = Math.Max(0, Math.Min(target.Icons.Count, insertIndex));
+            target.Icons.Insert(clamped, key);
+            assignedMap[key] = target;
+            plan.AffectedContainers.Add(target.Id);
+        }
+
+        private static void ApplyPendingContainerDrops(
+            List<PendingContainerDrop> pendingDrops,
+            Dictionary<string, ContainerModel> assignedMap,
+            IconMetrics metrics,
+            int effectivePad,
+            bool autoExpand,
+            SyncPlan plan)
+        {
+            List<ContainerModel> targets = new List<ContainerModel>();
+            Dictionary<string, List<PendingContainerDrop>> byTarget = new Dictionary<string, List<PendingContainerDrop>>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < pendingDrops.Count; i++)
+            {
+                PendingContainerDrop d = pendingDrops[i];
+                List<PendingContainerDrop> group;
+                if (!byTarget.TryGetValue(d.TargetContainer.Id, out group))
+                {
+                    group = new List<PendingContainerDrop>();
+                    byTarget[d.TargetContainer.Id] = group;
+                    targets.Add(d.TargetContainer);
+                }
+                group.Add(d);
+            }
+
+            int pad = Math.Max(4, effectivePad);
+            int cellH = Math.Max(32, metrics.CellHeight);
+
+            for (int ti = 0; ti < targets.Count; ti++)
+            {
+                ContainerModel target = targets[ti];
+                List<PendingContainerDrop> group = byTarget[target.Id];
+
+                if (group.Count == 1)
+                {
+                    PendingContainerDrop d = group[0];
+                    if (d.CurrentOwner == target)
+                    {
+                        int curIdx = FindIconIndexIgnoreCase(target.Icons, d.Icon.Key);
+                        if (curIdx >= 0)
+                        {
+                            int newIdx = ContainerLayout.ComputeDropInsertIndex(
+                                target,
+                                new Point(d.Icon.X, d.Icon.Y),
+                                curIdx,
+                                metrics,
+                                effectivePad,
+                                autoExpand);
+                            if (newIdx != curIdx)
+                            {
+                                string existingKey = target.Icons[curIdx];
+                                target.Icons.RemoveAt(curIdx);
+                                if (newIdx > target.Icons.Count) newIdx = target.Icons.Count;
+                                target.Icons.Insert(newIdx, existingKey);
+                                EnsureSlotRowVisible(target, newIdx, metrics, effectivePad, autoExpand);
+                                plan.AffectedContainers.Add(target.Id);
+                                plan.ConfigChanged = true;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        int insertIdx = ContainerLayout.ComputeDropInsertIndex(
+                            target,
+                            new Point(d.Icon.X, d.Icon.Y),
+                            -1,
+                            metrics,
+                            effectivePad,
+                            autoExpand);
+                        InsertIconIntoContainerAt(assignedMap, d.Icon.Key, target, insertIdx, plan);
+                        EnsureSlotRowVisible(target, insertIdx, metrics, effectivePad, autoExpand);
+                        plan.ConfigChanged = true;
+                    }
+                }
+                else
+                {
+                    int startY = target.Y + ContainerLayout.TitleBarHeight + pad - metrics.ListViewInsetY;
+                    group.Sort(delegate(PendingContainerDrop a, PendingContainerDrop b)
+                    {
+                        int rowA = (int)Math.Floor(((a.Icon.Y - startY) / (double)cellH) + 0.5);
+                        int rowB = (int)Math.Floor(((b.Icon.Y - startY) / (double)cellH) + 0.5);
+                        if (rowA != rowB) return rowA.CompareTo(rowB);
+                        int cmpX = a.Icon.X.CompareTo(b.Icon.X);
+                        if (cmpX != 0) return cmpX;
+                        return a.Icon.Index.CompareTo(b.Icon.Index);
+                    });
+
+                    List<string> beforeOrder = new List<string>(target.Icons);
+                    bool anyCrossContainer = false;
+
+                    int leadOldIdx = (group[0].CurrentOwner == target)
+                        ? FindIconIndexIgnoreCase(target.Icons, group[0].Icon.Key)
+                        : -1;
+                    int leadTarget = ContainerLayout.ComputeDropInsertIndex(
+                        target,
+                        new Point(group[0].Icon.X, group[0].Icon.Y),
+                        leadOldIdx,
+                        metrics,
+                        effectivePad,
+                        autoExpand);
+
+                    for (int gi = 0; gi < group.Count; gi++)
+                    {
+                        PendingContainerDrop d = group[gi];
+                        if (d.CurrentOwner != target)
+                        {
+                            anyCrossContainer = true;
+                        }
+                        if (d.CurrentOwner != null)
+                        {
+                            RemoveIconIgnoreCase(d.CurrentOwner.Icons, d.Icon.Key);
+                            if (d.CurrentOwner != target)
+                            {
+                                plan.AffectedContainers.Add(d.CurrentOwner.Id);
+                            }
+                        }
+                        RemoveIconIgnoreCase(target.Icons, d.Icon.Key);
+                    }
+
+                    int insertAt = Math.Max(0, Math.Min(target.Icons.Count, leadTarget));
+                    for (int gi = 0; gi < group.Count; gi++)
+                    {
+                        target.Icons.Insert(insertAt + gi, group[gi].Icon.Key);
+                        assignedMap[group[gi].Icon.Key] = target;
+                    }
+
+                    if (anyCrossContainer || !ListsEqualIgnoreCase(beforeOrder, target.Icons))
+                    {
+                        EnsureSlotRowVisible(target, insertAt + group.Count - 1, metrics, effectivePad, autoExpand);
+                        plan.AffectedContainers.Add(target.Id);
+                        plan.ConfigChanged = true;
+                    }
+                }
+            }
         }
 
         public static void SeedBaseline(AppConfig config, IList<DesktopIconState> currentIcons)
