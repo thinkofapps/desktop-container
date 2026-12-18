@@ -20,8 +20,6 @@ namespace DesktopContainer
         private IntPtr _hListView;
         private IntPtr _hDesktopHost;
         private IntPtr _hWallpaperWorkerW;
-        private int _lastAppliedSpacingX = -1;
-        private int _lastAppliedSpacingY = -1;
 
         public IntPtr ListViewHandle { get { return _hListView; } }
         public IntPtr DesktopHostHandle { get { return VeilHostHandle; } }
@@ -44,8 +42,6 @@ namespace DesktopContainer
             _hListView = IntPtr.Zero;
             _hDesktopHost = IntPtr.Zero;
             _hWallpaperWorkerW = IntPtr.Zero;
-            _lastAppliedSpacingX = -1;
-            _lastAppliedSpacingY = -1;
 
             if (_hProgman == IntPtr.Zero)
             {
@@ -687,6 +683,11 @@ namespace DesktopContainer
                         Win32.ClientToScreen(_hListView, ref screenPos);
 
                         Rectangle bounds = new Rectangle(screenPos.X + excessInsetX, screenPos.Y + insetY, cellBoxW, boxH);
+                        int itemState = Win32.SendMessage(
+                            _hListView,
+                            Win32.LVM_GETITEMSTATE,
+                            new IntPtr(i),
+                            new IntPtr(Win32.LVIS_SELECTED)).ToInt32();
 
                         DesktopIconState item = new DesktopIconState();
                         item.Index = i;
@@ -694,6 +695,8 @@ namespace DesktopContainer
                         item.X = screenPos.X;
                         item.Y = screenPos.Y;
                         item.Bounds = bounds;
+                        item.IsSelected = (itemState & Win32.LVIS_SELECTED) != 0;
+                        item.HasSelectionState = true;
                         rawItems.Add(item);
 
                         int existingCount;
@@ -945,8 +948,6 @@ namespace DesktopContainer
 
             if (applied)
             {
-                _lastAppliedSpacingX = -1;
-                _lastAppliedSpacingY = -1;
                 EnsureDesktopArrangementMode(disableSnapToGrid);
             }
 
@@ -955,24 +956,10 @@ namespace DesktopContainer
 
         public void ApplyDesktopIconSpacing(int cellWidth, int cellHeight, bool forceApply)
         {
-            if (!IsAvailable) return;
-            int cx = Math.Max(28, Math.Min(320, cellWidth));
-            int cy = Math.Max(32, Math.Min(320, cellHeight));
-
-            if (!forceApply && cx == _lastAppliedSpacingX && cy == _lastAppliedSpacingY)
-            {
-                int current = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
-                int curX = current & 0xFFFF;
-                int curY = (current >> 16) & 0xFFFF;
-                if (Math.Abs(curX - cx) <= 2 && Math.Abs(curY - cy) <= 2)
-                {
-                    return;
-                }
-            }
-
-            _lastAppliedSpacingX = cx;
-            _lastAppliedSpacingY = cy;
-            Win32.SendMessage(_hListView, Win32.LVM_SETICONSPACING, IntPtr.Zero, Win32.MakePointLParam(cx, cy));
+            // Intentionally do not send LVM_SETICONSPACING to Explorer's desktop SysListView32:
+            // mutating global ListView icon spacing causes comctl32 / CDefView to rescale and displace
+            // existing desktop icons between sync polls. Container icon spacing is positioned directly
+            // with 1px precision via LVM_SETITEMPOSITION while Auto-Arrange and Snap-to-Grid are off.
         }
 
         public IconMetrics MeasureIconMetrics(IList<DesktopIconState> currentIcons)
@@ -1001,7 +988,6 @@ namespace DesktopContainer
 
             if (IsAvailable)
             {
-                ApplyDesktopIconSpacing(metrics.CellWidth, metrics.CellHeight, forceApplyListViewSpacing);
                 int insetX;
                 int insetY;
                 MeasureLiveListViewIconInsets(metrics, dpiScale, out insetX, out insetY);

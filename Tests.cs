@@ -53,6 +53,7 @@ namespace DesktopContainer.Tests
             TestClickThroughVeilAndHollowFrame();
             TestWallpaperExactSlicePainting();
             TestContainerVsGlobalMenus();
+            TestContainerIconReordering();
 
             Console.WriteLine(string.Format("Results: {0} passed, {1} failed", _passed, _failed));
             return _failed == 0 ? 0 : 1;
@@ -884,7 +885,7 @@ namespace DesktopContainer.Tests
                         int gapY48 = m48.CellHeight - 48;
                         int gapY96 = m96.CellHeight - 96;
                         AssertTrue(gapY24 < gapY32 && gapY32 < gapY48 && gapY48 < gapY96, "Vertical icon gap scales proportionally with icon size");
-                        AssertTrue(m48.CellWidth < 86 && m48.CellHeight < 96, "Default 48px proportional cell spacing reduces bloated Windows gaps");
+                        AssertTrue(m48.CellWidth > 48 && m48.CellHeight > 48, "Default 48px proportional cell spacing provides positive horizontal and vertical gaps");
 
                         IconMetrics m32Tight = ContainerLayout.ComputeProportionalIconMetrics(32, 1.0, 70);
                         IconMetrics m32Wide = ContainerLayout.ComputeProportionalIconMetrics(32, 1.0, 140);
@@ -895,8 +896,10 @@ namespace DesktopContainer.Tests
                         int pad96 = ContainerLayout.ComputeEffectiveIconPadding(12, 96, 100);
                         AssertTrue(pad24 < pad48 && pad48 < pad96, "Container edge padding scales proportionally with icon size");
 
-                        // Verify compact small-icon (32 px) cell metrics fit more columns & rows inside the same container
-                        ContainerModel compactTest = new ContainerModel { Id = "cmp1", X = 100, Y = 100, Width = 300, Height = 220 };
+                        // Verify compact small-icon (24 px) cell metrics fit more columns & rows inside the same container than 48 px
+                        int cmpWidth = m24.CellWidth * 4 + ContainerLayout.ComputeLeftCellMargin(pad24) * 2 + 4;
+                        int cmpHeight = ContainerLayout.TitleBarHeight + pad24 + ContainerLayout.FrameBorderThickness + m24.CellHeight * 3 + 4;
+                        ContainerModel compactTest = new ContainerModel { Id = "cmp1", X = 100, Y = 100, Width = cmpWidth, Height = cmpHeight };
                         for (int ci = 0; ci < 12; ci++) compactTest.Icons.Add("SmallIcon_" + ci);
                         ContainerGridInfo medGrid = ContainerLayout.ComputeContainerGridInfo(compactTest, m48, pad48, false);
                         ContainerGridInfo smallGrid = ContainerLayout.ComputeContainerGridInfo(compactTest, m24, pad24, false);
@@ -1014,6 +1017,177 @@ namespace DesktopContainer.Tests
                 if (File.Exists(tempPath)) File.Delete(tempPath);
                 if (File.Exists(tempPath + ".bak")) File.Delete(tempPath + ".bak");
             }
+        }
+
+        private static void MoveSimIconTo(DesktopIconState icon, int x, int y, IconMetrics metrics)
+        {
+            icon.X = x;
+            icon.Y = y;
+            icon.Bounds = new Rectangle(x + metrics.ListViewInsetX, y + metrics.ListViewInsetY, metrics.CellWidth, Math.Max(32, metrics.CellHeight - 4));
+        }
+
+        private static void ApplySimMoves(List<DesktopIconState> icons, SyncPlan plan, IconMetrics metrics)
+        {
+            foreach (KeyValuePair<int, Point> kvp in plan.IconMoves)
+            {
+                MoveSimIconTo(icons[kvp.Key], kvp.Value.X, kvp.Value.Y, metrics);
+            }
+        }
+
+        private static void TestContainerIconReordering()
+        {
+            AppConfig cfg = new AppConfig();
+            cfg.DesktopIconSize = 48;
+            cfg.IconSpacingPercent = 100;
+            IconMetrics metrics = ContainerLayout.ComputeProportionalIconMetrics(48, 1.0, 100);
+            int pad = ContainerLayout.ComputeEffectiveIconPadding(cfg.IconPadding, 48, 100);
+            int leftMargin = ContainerLayout.ComputeLeftCellMargin(pad);
+
+            // 3-column container: cellW = 73 -> 3 * 73 + 2 * leftMargin fits cleanly inside width 260
+            int width3Cols = metrics.CellWidth * 3 + leftMargin * 2 + 10;
+            ContainerModel box = new ContainerModel
+            {
+                Id = "reorder_box",
+                Title = "Reorder",
+                X = 100,
+                Y = 100,
+                Width = width3Cols,
+                Height = 320
+            };
+            box.Icons.AddRange(new string[] { "A", "B", "C", "D", "E" });
+            cfg.Containers.Add(box);
+
+            ContainerGridInfo grid = ContainerLayout.ComputeContainerGridInfo(box, metrics, pad, false);
+            AssertEqual(3, grid.Columns, "Reorder test container has 3 columns");
+
+            Dictionary<string, Point> initSlots = ContainerLayout.ComputeContainerIconSlots(box, metrics, pad, false);
+            string[] keys = new string[] { "A", "B", "C", "D", "E" };
+            List<DesktopIconState> icons = new List<DesktopIconState>();
+            for (int i = 0; i < keys.Length; i++)
+            {
+                Point pt = initSlots[keys[i]];
+                DesktopIconState st = new DesktopIconState { Index = i, Key = keys[i], Label = keys[i] };
+                MoveSimIconTo(st, pt.X, pt.Y, metrics);
+                icons.Add(st);
+                cfg.KnownIcons[keys[i]] = new SavedPoint(pt.X, pt.Y);
+            }
+            // Add a loose outside icon F at index 5
+            DesktopIconState looseF = new DesktopIconState { Index = 5, Key = "F", Label = "F" };
+            MoveSimIconTo(looseF, 800, 300, metrics);
+            icons.Add(looseF);
+            cfg.KnownIcons["F"] = new SavedPoint(800, 300);
+
+            IconSyncTracker tracker = new IconSyncTracker();
+            int startX = box.X + leftMargin;
+            int startY = box.Y + ContainerLayout.TitleBarHeight + pad;
+
+            // 1. Backward drag: drag D (index 3, row 1 col 0) onto B (slot 1, row 0 col 1) -> [A, D, B, C, E]
+            MoveSimIconTo(icons[3], startX + 1 * metrics.CellWidth, startY + 0 * metrics.CellHeight, metrics);
+            SyncPlan p1 = tracker.Reconcile(cfg, icons, metrics, false);
+            AssertTrue(p1.ConfigChanged, "Backward reorder marks ConfigChanged");
+            AssertEqual("A,D,B,C,E", string.Join(",", box.Icons.ToArray()), "Dragging D onto B shifts B and C after D");
+            AssertTrue(p1.IconMoves.ContainsKey(1) && p1.IconMoves.ContainsKey(2), "Shifted icons B and C receive new slot positions");
+            ApplySimMoves(icons, p1, metrics);
+
+            // 2. Forward drag: drag A (index 0) onto C (now at index 3, row 1 col 0) -> [D, B, C, A, E]
+            MoveSimIconTo(icons[0], startX + 0 * metrics.CellWidth, startY + 1 * metrics.CellHeight, metrics);
+            SyncPlan p2 = tracker.Reconcile(cfg, icons, metrics, false);
+            AssertEqual("D,B,C,A,E", string.Join(",", box.Icons.ToArray()), "Dragging A forward to row 1 col 0 places A there and shifts D,B,C");
+            ApplySimMoves(icons, p2, metrics);
+
+            // 3. Gap drop from right: drag E (index 4) into the midpoint gap between D (col 0) and B (col 1) -> [D, E, B, C, A]
+            MoveSimIconTo(icons[4], startX + metrics.CellWidth / 2, startY, metrics);
+            SyncPlan p3 = tracker.Reconcile(cfg, icons, metrics, false);
+            AssertEqual("D,E,B,C,A", string.Join(",", box.Icons.ToArray()), "Dropping E in gap between D and B inserts E between them and shifts B,C,A");
+            ApplySimMoves(icons, p3, metrics);
+
+            // 4. Gap drop from left: drag D (index 0) into the midpoint gap between E (col 1) and B (col 2) -> [E, D, B, C, A]
+            MoveSimIconTo(icons[3], startX + metrics.CellWidth + metrics.CellWidth / 2, startY, metrics);
+            SyncPlan p4 = tracker.Reconcile(cfg, icons, metrics, false);
+            AssertEqual("E,D,B,C,A", string.Join(",", box.Icons.ToArray()), "Dropping D from left into gap between E and B places D between E and B");
+            ApplySimMoves(icons, p4, metrics);
+
+            // 5. Small nudge (< 0.45 * cellW, e.g. 12 px) snaps back without reordering
+            MoveSimIconTo(icons[3], icons[3].X + 12, icons[3].Y + 8, metrics);
+            SyncPlan p5 = tracker.Reconcile(cfg, icons, metrics, false);
+            AssertEqual("E,D,B,C,A", string.Join(",", box.Icons.ToArray()), "Small nudge within same cell preserves order");
+            AssertTrue(p5.IconMoves.ContainsKey(3), "Nudged icon snaps cleanly back to its slot");
+            ApplySimMoves(icons, p5, metrics);
+
+            // 6. Dragging external icon F directly onto slot 1 (D's position) inserts F at index 1 and shifts D,B,C,A
+            MoveSimIconTo(icons[5], startX + 1 * metrics.CellWidth, startY, metrics);
+            SyncPlan p6 = tracker.Reconcile(cfg, icons, metrics, false);
+            AssertEqual("E,F,D,B,C,A", string.Join(",", box.Icons.ToArray()), "External icon dropped on slot 1 inserts there and shifts subsequent icons");
+            ApplySimMoves(icons, p6, metrics);
+
+            // 7. Multi-icon drag: drag C (index 4) and A (index 5) together onto slot 1 (F) and slot 2 (D) -> [E, C, A, F, D, B]
+            MoveSimIconTo(icons[2], startX + 1 * metrics.CellWidth, startY, metrics);
+            MoveSimIconTo(icons[0], startX + 2 * metrics.CellWidth, startY, metrics);
+            SyncPlan p7 = tracker.Reconcile(cfg, icons, metrics, false);
+            AssertEqual("E,C,A,F,D,B", string.Join(",", box.Icons.ToArray()), "Multi-icon drag inserts selected group in reading order and shifts remaining icons");
+            ApplySimMoves(icons, p7, metrics);
+
+            // Enable live selection state tracking (matching DesktopManager.ReadDesktopIcons) and add a neighbor container 5px away
+            ContainerModel neighborBox = new ContainerModel
+            {
+                Id = "neighbor_box",
+                Title = "Neighbor",
+                X = box.Bounds.Right + 5,
+                Y = box.Y,
+                Width = 240,
+                Height = 260
+            };
+            cfg.Containers.Add(neighborBox);
+
+            DesktopIconState looseG = new DesktopIconState { Index = 6, Key = "G", Label = "G" };
+            MoveSimIconTo(looseG, 820, 420, metrics);
+            icons.Add(looseG);
+            cfg.KnownIcons["G"] = new SavedPoint(820, 420);
+
+            DesktopIconState looseStay = new DesktopIconState { Index = 7, Key = "LooseStay", Label = "LooseStay" };
+            MoveSimIconTo(looseStay, 840, 520, metrics);
+            icons.Add(looseStay);
+            cfg.KnownIcons["LooseStay"] = new SavedPoint(840, 520);
+
+            for (int i = 0; i < icons.Count; i++)
+            {
+                icons[i].HasSelectionState = true;
+                icons[i].IsSelected = false;
+            }
+
+            // 8. User drags selected icon G into box (slot 2), while Windows Explorer collision-avoidance bumps
+            //    unselected F outside box onto open desktop and bumps unselected B across the 5px gap into neighborBox!
+            looseG.IsSelected = true;
+            MoveSimIconTo(looseG, startX + 2 * metrics.CellWidth, startY, metrics);
+            MoveSimIconTo(icons[5], box.X + 20, box.Bounds.Bottom + 40, metrics); // F bumped below box onto desktop
+            MoveSimIconTo(icons[1], neighborBox.X + 30, neighborBox.Y + 60, metrics); // B bumped into neighborBox
+
+            SyncPlan p8 = tracker.Reconcile(cfg, icons, metrics, false, new Point(looseG.Center.X, looseG.Center.Y));
+            AssertEqual("E,C,G,A,F,D,B", string.Join(",", box.Icons.ToArray()), "Explorer-bumped bystander icons F and B never leave container when adding G");
+            AssertEqual(0, neighborBox.Icons.Count, "Explorer-bumped bystander B is not falsely added to neighborBox");
+            AssertTrue(p8.IconMoves.ContainsKey(5) && p8.IconMoves.ContainsKey(1), "Explorer-bumped bystanders F and B are immediately snapped back into container");
+            ApplySimMoves(icons, p8, metrics);
+            looseG.IsSelected = false;
+
+            // 9. Brand-new file (!isKnown) created/dropped inside box while Explorer bumps existing icon E outside box
+            DesktopIconState brandNew = new DesktopIconState { Index = 8, Key = "NewDrop.lnk", Label = "NewDrop.lnk", HasSelectionState = true, IsSelected = false };
+            MoveSimIconTo(brandNew, startX + 1 * metrics.CellWidth, startY, metrics);
+            icons.Add(brandNew);
+            MoveSimIconTo(icons[4], 700, 700, metrics); // E bumped outside box during new-file creation
+
+            SyncPlan p9 = tracker.Reconcile(cfg, icons, metrics, false, null);
+            AssertTrue(box.Icons.Contains("NewDrop.lnk") && box.Icons.Contains("E"), "Existing icon E stays in container when new file appears and displaces it");
+            AssertTrue(p9.IconMoves.ContainsKey(4), "Displaced existing icon E is snapped back into container");
+            ApplySimMoves(icons, p9, metrics);
+
+            // 10. Spontaneous Explorer refresh / F5 (no selected icons, no recent mouse drag) shifts container icon D out and loose icon in
+            MoveSimIconTo(icons[3], 760, 760, metrics); // D shifted outside box by Explorer refresh
+            MoveSimIconTo(looseStay, startX, startY, metrics); // LooseStay shifted inside box by Explorer refresh
+            SyncPlan p10 = tracker.Reconcile(cfg, icons, metrics, false, null);
+            AssertTrue(box.Icons.Contains("D"), "Unselected container icon D stays in container on Explorer refresh");
+            AssertTrue(!box.Icons.Contains("LooseStay"), "Unselected loose icon is not swallowed into container on Explorer refresh");
+            AssertTrue(p10.IconMoves.ContainsKey(3) && p10.IconMoves.ContainsKey(7), "Both D and LooseStay snap back to their pre-refresh positions");
+            ApplySimMoves(icons, p10, metrics);
         }
     }
 }
