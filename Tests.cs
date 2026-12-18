@@ -793,6 +793,7 @@ namespace DesktopContainer.Tests
                         AssertEqual("Midnight Slate", dlg.SelectedTheme.Name, "SettingsDialog loads initial global theme");
                         AssertEqual(60, dlg.OverlayOpacityPercent, "SettingsDialog loads initial 60% opacity");
                         AssertEqual(0, dlg.DesktopIconSize, "SettingsDialog loads initial DesktopIconSize=0 (keep current)");
+                        AssertEqual(100, dlg.IconSpacingPercent, "SettingsDialog loads initial IconSpacingPercent=100");
                         AssertTrue(dlg.HideVeilOnHover, "SettingsDialog loads initial HideVeilOnHover");
                         AssertTrue(!dlg.StartOnWindowsLogin, "SettingsDialog defaults StartOnWindowsLogin to false");
                         AssertTrue(dlg.SnapContainers, "SettingsDialog loads initial SnapContainers");
@@ -803,6 +804,7 @@ namespace DesktopContainer.Tests
 
                         dlg.SelectThemeByName("Royal Indigo");
                         dlg.DesktopIconSize = 32;
+                        dlg.IconSpacingPercent = 80;
                         dlg.OverlayOpacityPercent = 35;
                         dlg.HideVeilOnHover = false;
                         dlg.SnapContainers = true;
@@ -812,12 +814,13 @@ namespace DesktopContainer.Tests
                         dlg.AutoDisableSnapToGrid = false;
                         dlg.StartOnWindowsLogin = true;
 
-                        AssertTrue(previewCount >= 7, "SettingsDialog fires LivePreviewChanged when controls change");
+                        AssertTrue(previewCount >= 8, "SettingsDialog fires LivePreviewChanged when controls change");
 
                         coord.ApplyGlobalSettingsFromDialog(dlg, true);
                         AppConfig savedCfg = ConfigStore.Load(tempPath);
                         AssertEqual("Royal Indigo", savedCfg.GetTheme().Name, "SettingsDialog saves Royal Indigo theme");
                         AssertEqual(32, savedCfg.DesktopIconSize, "SettingsDialog saves Small (32 px) DesktopIconSize");
+                        AssertEqual(80, savedCfg.IconSpacingPercent, "SettingsDialog saves IconSpacingPercent=80");
                         AssertEqual((int)Math.Round(35 * 255.0 / 100.0), savedCfg.OverlayAlpha, "SettingsDialog saves 35% overlay alpha");
                         AssertTrue(!savedCfg.HideVeilOnHover, "SettingsDialog saves HideVeilOnHover=false");
                         AssertEqual(24, savedCfg.SnapDistance, "SettingsDialog saves SnapDistance=24");
@@ -829,21 +832,75 @@ namespace DesktopContainer.Tests
                         dlg.ResetToDefaults();
                         AssertEqual("Midnight Slate", dlg.SelectedTheme.Name, "ResetToDefaults restores Midnight Slate");
                         AssertEqual(0, dlg.DesktopIconSize, "ResetToDefaults restores DesktopIconSize=0");
+                        AssertEqual(100, dlg.IconSpacingPercent, "ResetToDefaults restores IconSpacingPercent=100");
                         AssertEqual(60, dlg.OverlayOpacityPercent, "ResetToDefaults restores 60% opacity");
                         AssertEqual(10, dlg.SnapDistance, "ResetToDefaults restores 10px snap distance");
                         AssertTrue(!dlg.LockLayout, "ResetToDefaults restores LockLayout=false");
                         AssertTrue(!dlg.StartOnWindowsLogin, "ResetToDefaults disables StartOnWindowsLogin");
 
+                        // Verify proportional icon metrics: smaller icons produce smaller gaps, larger icons produce larger gaps
+                        IconMetrics m24 = ContainerLayout.ComputeProportionalIconMetrics(24, 1.0, 100);
+                        IconMetrics m32 = ContainerLayout.ComputeProportionalIconMetrics(32, 1.0, 100);
+                        IconMetrics m48 = ContainerLayout.ComputeProportionalIconMetrics(48, 1.0, 100);
+                        IconMetrics m96 = ContainerLayout.ComputeProportionalIconMetrics(96, 1.0, 100);
+
+                        int gapX24 = m24.CellWidth - 24;
+                        int gapX32 = m32.CellWidth - 32;
+                        int gapX48 = m48.CellWidth - 48;
+                        int gapX96 = m96.CellWidth - 96;
+                        AssertTrue(gapX24 < gapX32 && gapX32 < gapX48 && gapX48 < gapX96, "Horizontal icon gap scales proportionally with icon size");
+
+                        int gapY24 = m24.CellHeight - 24;
+                        int gapY32 = m32.CellHeight - 32;
+                        int gapY48 = m48.CellHeight - 48;
+                        int gapY96 = m96.CellHeight - 96;
+                        AssertTrue(gapY24 < gapY32 && gapY32 < gapY48 && gapY48 < gapY96, "Vertical icon gap scales proportionally with icon size");
+                        AssertTrue(m48.CellWidth < 86 && m48.CellHeight < 96, "Default 48px proportional cell spacing reduces bloated Windows gaps");
+
+                        IconMetrics m32Tight = ContainerLayout.ComputeProportionalIconMetrics(32, 1.0, 70);
+                        IconMetrics m32Wide = ContainerLayout.ComputeProportionalIconMetrics(32, 1.0, 140);
+                        AssertTrue(m32Tight.CellWidth < m32.CellWidth && m32.CellWidth < m32Wide.CellWidth, "IconSpacingPercent adjusts proportional gap tightly or widely");
+
+                        int pad24 = ContainerLayout.ComputeEffectiveIconPadding(12, 24, 100);
+                        int pad48 = ContainerLayout.ComputeEffectiveIconPadding(12, 48, 100);
+                        int pad96 = ContainerLayout.ComputeEffectiveIconPadding(12, 96, 100);
+                        AssertTrue(pad24 < pad48 && pad48 < pad96, "Container edge padding scales proportionally with icon size");
+
                         // Verify compact small-icon (32 px) cell metrics fit more columns & rows inside the same container
-                        ContainerModel compactTest = new ContainerModel { X = 100, Y = 100, Width = 300, Height = 220 };
+                        ContainerModel compactTest = new ContainerModel { Id = "cmp1", X = 100, Y = 100, Width = 300, Height = 220 };
                         for (int ci = 0; ci < 12; ci++) compactTest.Icons.Add("SmallIcon_" + ci);
-                        IconMetrics mediumMetrics = new IconMetrics { CellWidth = 86, CellHeight = 96, AnchorOffsetX = 14, AnchorOffsetY = 4 };
-                        IconMetrics smallMetrics = new IconMetrics { CellWidth = 52, CellHeight = 54, AnchorOffsetX = 10, AnchorOffsetY = 4 };
-                        ContainerGridInfo medGrid = ContainerLayout.ComputeContainerGridInfo(compactTest, mediumMetrics, 12, false);
-                        ContainerGridInfo smallGrid = ContainerLayout.ComputeContainerGridInfo(compactTest, smallMetrics, 12, false);
-                        AssertTrue(smallGrid.Columns > medGrid.Columns, "Small icon metrics pack more columns into container");
-                        AssertTrue(smallGrid.VisibleRows > medGrid.VisibleRows, "Small icon metrics pack more visible rows into container");
-                        AssertTrue(!smallGrid.HasOverflow && medGrid.HasOverflow, "12 small icons fit without overflow where medium icons overflow");
+                        ContainerGridInfo medGrid = ContainerLayout.ComputeContainerGridInfo(compactTest, m48, pad48, false);
+                        ContainerGridInfo smallGrid = ContainerLayout.ComputeContainerGridInfo(compactTest, m24, pad24, false);
+                        AssertTrue(smallGrid.Columns > medGrid.Columns, "Smaller proportional icon metrics pack more columns into container");
+                        AssertTrue(smallGrid.VisibleRows > medGrid.VisibleRows, "Smaller proportional icon metrics pack more visible rows into container");
+                        AssertTrue(!smallGrid.HasOverflow && medGrid.HasOverflow, "12 icons fit without overflow at 24px where 48px overflows");
+
+                        // Verify changing icon size repositions contained icons to tighter slots without losing container assignments
+                        AppConfig resizeCfg = new AppConfig();
+                        resizeCfg.DesktopIconSize = 48;
+                        ContainerModel resizeBox = new ContainerModel { Id = "rz1", Title = "ResizeReflow", X = 100, Y = 100, Width = 320, Height = 240 };
+                        resizeBox.Icons.Add("Alpha.lnk");
+                        resizeBox.Icons.Add("Beta.lnk");
+                        resizeCfg.Containers.Add(resizeBox);
+
+                        Dictionary<string, Point> slots48 = ContainerLayout.ComputeContainerIconSlots(resizeBox, m48, pad48, false);
+                        resizeCfg.KnownIcons["Alpha.lnk"] = new SavedPoint(slots48["Alpha.lnk"].X, slots48["Alpha.lnk"].Y);
+                        resizeCfg.KnownIcons["Beta.lnk"] = new SavedPoint(slots48["Beta.lnk"].X, slots48["Beta.lnk"].Y);
+
+                        // Explorer shifts coordinates when icon size changes from 48 -> 24, then forceRepositionAll reconciles
+                        resizeCfg.DesktopIconSize = 24;
+                        List<DesktopIconState> postResizeDesktop = new List<DesktopIconState>
+                        {
+                            new DesktopIconState { Index = 0, Key = "Alpha.lnk", Label = "Alpha.lnk", X = 40, Y = 40, Bounds = new Rectangle(30, 36, 42, 46) },
+                            new DesktopIconState { Index = 1, Key = "Beta.lnk", Label = "Beta.lnk", X = 95, Y = 40, Bounds = new Rectangle(85, 36, 42, 46) }
+                        };
+                        IconSyncTracker resizeTracker = new IconSyncTracker();
+                        SyncPlan resizePlan = resizeTracker.Reconcile(resizeCfg, postResizeDesktop, m24, true);
+                        AssertEqual(2, resizeBox.Icons.Count, "Icons remain assigned to container during icon-size transition");
+                        AssertTrue(resizePlan.IconMoves.ContainsKey(0) && resizePlan.IconMoves.ContainsKey(1), "Both icons scheduled to reposition for new 24px size");
+                        int dist48 = slots48["Beta.lnk"].X - slots48["Alpha.lnk"].X;
+                        int dist24 = resizePlan.IconMoves[1].X - resizePlan.IconMoves[0].X;
+                        AssertTrue(dist24 > 0 && dist24 < dist48, "Repositioned 24px icons sit closer together than 48px icons");
 
                         // Custom color scheme: pick custom Title Bar, Border, and Background colors
                         Color customTitle = Color.FromArgb(242, 245, 250); // light custom titlebar

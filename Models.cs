@@ -142,6 +142,9 @@ namespace DesktopContainer
         [DataMember(Order = 20)]
         public bool StartOnWindowsLogin { get; set; }
 
+        [DataMember(Order = 21)]
+        public int IconSpacingPercent { get; set; }
+
         public AppConfig()
         {
             ApplyDefaults();
@@ -173,6 +176,7 @@ namespace DesktopContainer
             CustomBorderArgb = defTheme.BorderArgb;
             DesktopIconSize = 0; // 0 = keep current Windows desktop icon size
             StartOnWindowsLogin = false;
+            IconSpacingPercent = 100; // 100% = compact gap proportional to icon size
             IconPadding = 12;
             Containers = new List<ContainerModel>();
             KnownIcons = new Dictionary<string, SavedPoint>(StringComparer.OrdinalIgnoreCase);
@@ -218,6 +222,7 @@ namespace DesktopContainer
         public int CellHeight;
         public int AnchorOffsetX;
         public int AnchorOffsetY;
+        public int LogicalIconSize;
     }
 
     public enum HitZone

@@ -174,6 +174,7 @@ namespace DesktopContainer
         public const int LVM_GETITEMCOUNT = LVM_FIRST + 4;
         public const int LVM_SETITEMPOSITION = LVM_FIRST + 15;
         public const int LVM_GETITEMSPACING = LVM_FIRST + 51;
+        public const int LVM_SETICONSPACING = LVM_FIRST + 53;
         public const int LVM_SETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 54;
         public const int LVM_GETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 55;
 
@@ -228,6 +229,9 @@ namespace DesktopContainer
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr hwnd);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
@@ -351,6 +355,25 @@ namespace DesktopContainer
         {
             int packed = ((y & 0xFFFF) << 16) | (x & 0xFFFF);
             return new IntPtr(packed);
+        }
+
+        public static double GetDpiScaleForWindow(IntPtr hwnd)
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                try
+                {
+                    uint dpi = GetDpiForWindow(hwnd);
+                    if (dpi >= 72 && dpi <= 576)
+                    {
+                        return dpi / 96.0;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return 1.0;
         }
 
         public static string GetClassNameString(IntPtr hWnd)

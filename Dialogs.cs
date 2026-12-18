@@ -177,6 +177,8 @@ namespace DesktopContainer
         private readonly Button _bgColorBtn;
         private readonly ComboBox _iconSizeCombo;
         private readonly List<int> _iconSizeValues = new List<int>();
+        private readonly TrackBar _iconSpacingTrack;
+        private readonly Label _iconSpacingValueLabel;
         private readonly TrackBar _opacityTrack;
         private readonly Label _opacityValueLabel;
         private readonly CheckBox _hideOnHoverCheck;
@@ -280,6 +282,17 @@ namespace DesktopContainer
             }
         }
 
+        public int IconSpacingPercent
+        {
+            get { return _iconSpacingTrack.Value; }
+            set
+            {
+                int clamped = Math.Max(60, Math.Min(160, value));
+                _iconSpacingTrack.Value = clamped;
+                _iconSpacingValueLabel.Text = string.Format("{0}%", clamped);
+            }
+        }
+
         public int OverlayOpacityPercent
         {
             get { return _opacityTrack.Value; }
@@ -358,7 +371,7 @@ namespace DesktopContainer
             ShowInTaskbar = true;
             StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
-            ClientSize = new Size(444, 568);
+            ClientSize = new Size(444, 616);
             BackColor = Color.FromArgb(32, 32, 36);
             ForeColor = Color.FromArgb(242, 244, 248);
             Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
@@ -388,7 +401,7 @@ namespace DesktopContainer
             }
 
             // --- Card 1: Appearance ---
-            Panel appearanceCard = CreateCardPanel(new Rectangle(16, 14, 412, 240), cardBg, cardBorder);
+            Panel appearanceCard = CreateCardPanel(new Rectangle(16, 14, 412, 288), cardBg, cardBorder);
             Controls.Add(appearanceCard);
 
             Label appHeader = new Label();
@@ -505,9 +518,44 @@ namespace DesktopContainer
             DesktopIconSize = cfg.DesktopIconSize;
             appearanceCard.Controls.Add(_iconSizeCombo);
 
+            Label spacingLbl = new Label();
+            spacingLbl.Text = "Icon gap:";
+            spacingLbl.Location = new Point(16, 152);
+            spacingLbl.AutoSize = true;
+            appearanceCard.Controls.Add(spacingLbl);
+
+            int initialSpacingPct = cfg.IconSpacingPercent > 0 ? Math.Max(60, Math.Min(160, cfg.IconSpacingPercent)) : 100;
+
+            _iconSpacingTrack = new TrackBar();
+            _iconSpacingTrack.Minimum = 60;
+            _iconSpacingTrack.Maximum = 160;
+            _iconSpacingTrack.SmallChange = 5;
+            _iconSpacingTrack.LargeChange = 15;
+            _iconSpacingTrack.TickStyle = TickStyle.None;
+            _iconSpacingTrack.AutoSize = false;
+            _iconSpacingTrack.BackColor = cardBg;
+            _iconSpacingTrack.Bounds = new Rectangle(146, 148, 206, 28);
+            _iconSpacingTrack.Value = initialSpacingPct;
+            appearanceCard.Controls.Add(_iconSpacingTrack);
+
+            _iconSpacingValueLabel = new Label();
+            _iconSpacingValueLabel.Text = string.Format("{0}%", initialSpacingPct);
+            _iconSpacingValueLabel.Location = new Point(356, 152);
+            _iconSpacingValueLabel.Size = new Size(44, 20);
+            _iconSpacingValueLabel.TextAlign = ContentAlignment.MiddleRight;
+            appearanceCard.Controls.Add(_iconSpacingValueLabel);
+
+            Label spacingHint = new Label();
+            spacingHint.Text = "Scales with icon size (lower = tighter gaps)";
+            spacingHint.Font = new Font("Segoe UI", 8.25f, FontStyle.Regular);
+            spacingHint.ForeColor = mutedText;
+            spacingHint.Location = new Point(152, 177);
+            spacingHint.AutoSize = true;
+            appearanceCard.Controls.Add(spacingHint);
+
             Label opacityLbl = new Label();
             opacityLbl.Text = "Overlay opacity:";
-            opacityLbl.Location = new Point(16, 156);
+            opacityLbl.Location = new Point(16, 204);
             opacityLbl.AutoSize = true;
             appearanceCard.Controls.Add(opacityLbl);
 
@@ -522,13 +570,13 @@ namespace DesktopContainer
             _opacityTrack.TickStyle = TickStyle.None;
             _opacityTrack.AutoSize = false;
             _opacityTrack.BackColor = cardBg;
-            _opacityTrack.Bounds = new Rectangle(146, 152, 206, 28);
+            _opacityTrack.Bounds = new Rectangle(146, 200, 206, 28);
             _opacityTrack.Value = initialPct;
             appearanceCard.Controls.Add(_opacityTrack);
 
             _opacityValueLabel = new Label();
             _opacityValueLabel.Text = string.Format("{0}%", initialPct);
-            _opacityValueLabel.Location = new Point(356, 156);
+            _opacityValueLabel.Location = new Point(356, 204);
             _opacityValueLabel.Size = new Size(44, 20);
             _opacityValueLabel.TextAlign = ContentAlignment.MiddleRight;
             appearanceCard.Controls.Add(_opacityValueLabel);
@@ -537,19 +585,19 @@ namespace DesktopContainer
             opacityHint.Text = "0% = full visibility   •   100% = hidden into wallpaper";
             opacityHint.Font = new Font("Segoe UI", 8.25f, FontStyle.Regular);
             opacityHint.ForeColor = mutedText;
-            opacityHint.Location = new Point(152, 181);
+            opacityHint.Location = new Point(152, 229);
             opacityHint.AutoSize = true;
             appearanceCard.Controls.Add(opacityHint);
 
             _hideOnHoverCheck = new CheckBox();
             _hideOnHoverCheck.Text = "Hide background overlay on hover (smooth reveal)";
             _hideOnHoverCheck.Checked = cfg.HideVeilOnHover;
-            _hideOnHoverCheck.Location = new Point(16, 206);
+            _hideOnHoverCheck.Location = new Point(16, 254);
             _hideOnHoverCheck.AutoSize = true;
             appearanceCard.Controls.Add(_hideOnHoverCheck);
 
             // --- Card 2: Layout & Behavior ---
-            Panel behaviorCard = CreateCardPanel(new Rectangle(16, 266, 412, 246), cardBg, cardBorder);
+            Panel behaviorCard = CreateCardPanel(new Rectangle(16, 314, 412, 246), cardBg, cardBorder);
             Controls.Add(behaviorCard);
 
             Label behHeader = new Label();
@@ -639,7 +687,7 @@ namespace DesktopContainer
             // --- Footer Buttons ---
             Button resetBtn = new Button();
             resetBtn.Text = "Reset Defaults";
-            resetBtn.Location = new Point(16, 525);
+            resetBtn.Location = new Point(16, 573);
             resetBtn.Size = new Size(118, 30);
             resetBtn.FlatStyle = FlatStyle.Flat;
             resetBtn.FlatAppearance.BorderColor = cardBorder;
@@ -651,7 +699,7 @@ namespace DesktopContainer
             Button okBtn = new Button();
             okBtn.Text = "Save";
             okBtn.DialogResult = DialogResult.OK;
-            okBtn.Location = new Point(250, 525);
+            okBtn.Location = new Point(250, 573);
             okBtn.Size = new Size(86, 30);
             okBtn.FlatStyle = FlatStyle.Flat;
             okBtn.FlatAppearance.BorderSize = 0;
@@ -662,7 +710,7 @@ namespace DesktopContainer
             Button cancelBtn = new Button();
             cancelBtn.Text = "Cancel";
             cancelBtn.DialogResult = DialogResult.Cancel;
-            cancelBtn.Location = new Point(342, 525);
+            cancelBtn.Location = new Point(342, 573);
             cancelBtn.Size = new Size(86, 30);
             cancelBtn.FlatStyle = FlatStyle.Flat;
             cancelBtn.FlatAppearance.BorderColor = cardBorder;
@@ -695,6 +743,11 @@ namespace DesktopContainer
                 RaiseLivePreview();
             };
             _iconSizeCombo.SelectedIndexChanged += delegate { RaiseLivePreview(); };
+            _iconSpacingTrack.ValueChanged += delegate
+            {
+                _iconSpacingValueLabel.Text = string.Format("{0}%", _iconSpacingTrack.Value);
+                RaiseLivePreview();
+            };
             _opacityTrack.ValueChanged += delegate
             {
                 _opacityValueLabel.Text = string.Format("{0}%", _opacityTrack.Value);
@@ -825,6 +878,8 @@ namespace DesktopContainer
             _lastPresetIndex = 0;
             _themeCombo.SelectedIndex = 0;
             _iconSizeCombo.SelectedIndex = 0;
+            _iconSpacingTrack.Value = 100;
+            _iconSpacingValueLabel.Text = "100%";
             _opacityTrack.Value = 60;
             _opacityValueLabel.Text = "60%";
             _hideOnHoverCheck.Checked = true;
@@ -852,6 +907,7 @@ namespace DesktopContainer
             target.TitleBarArgb = theme.TitleBarArgb;
             target.BorderArgb = theme.BorderArgb;
             target.DesktopIconSize = DesktopIconSize;
+            target.IconSpacingPercent = IconSpacingPercent;
             target.OverlayAlpha = OverlayAlpha;
             target.HideVeilOnHover = HideVeilOnHover;
             target.SnapContainers = SnapContainers;
