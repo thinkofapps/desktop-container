@@ -15,6 +15,8 @@ A lightweight, portable Windows-native desktop organizer. It places translucent,
 Run `build.bat` (or `powershell -ExecutionPolicy Bypass -File build.ps1`) to compile `bin\DesktopContainer.exe` using the built-in Windows C# compiler (`csc.exe`).
 Launch `bin\DesktopContainer.exe` directly — no installation required. Control global options from the **Desktop Container** system tray icon.
 
+If the main layout file cannot be read, the app tries `containers.json.bak` and tells you which settings it loaded. Icon synchronization pauses when Explorer cannot provide a complete icon list. Desktop icons use filesystem IDs where available, with Windows Shell parsing names as a fallback. When upgrading an existing layout, only unambiguous display-name assignments are migrated automatically; verify or reassign icons that shared a name.
+
 ## License
 Released under the **MIT License** — see [LICENSE](LICENSE).
 

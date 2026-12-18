@@ -203,6 +203,7 @@ namespace DesktopContainer
         public int Index { get; set; }
         public string Key { get; set; }
         public string Label { get; set; }
+        internal string ShellParsingName { get; set; }
         public int X { get; set; }
         public int Y { get; set; }
         public Rectangle Bounds { get; set; }

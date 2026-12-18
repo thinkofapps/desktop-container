@@ -4,6 +4,8 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.Serialization;
+using System.Security;
 using System.Windows.Forms;
 
 namespace DesktopContainer
@@ -11,6 +13,7 @@ namespace DesktopContainer
     public sealed class ContainerCoordinator : ApplicationContext
     {
         private readonly string _configPath;
+        private readonly Action<string> _showConfigWarning;
         private AppConfig _config;
         private readonly DesktopManager _desktop = new DesktopManager();
         private readonly WallpaperProvider _wallpaper = new WallpaperProvider();
@@ -53,6 +56,9 @@ namespace DesktopContainer
 
         private int _wallpaperPollCounter;
         private bool _notifiedOffscreenFallback;
+        private bool _notifiedIncompleteDesktopRead;
+        private bool _needsIconBaseline;
+        private bool _iconConfigChangedOnRead;
         private bool _isContextMenuOpen;
         private ContextMenuStrip _activeContextMenu;
         private int _activeMenuContainerIdx = -1;
@@ -120,9 +126,21 @@ namespace DesktopContainer
         }
 
         public ContainerCoordinator(string configPath)
+            : this(configPath, delegate(string warning)
+            {
+                MessageBox.Show(warning, "Desktop Container", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            })
+        {
+        }
+
+        internal ContainerCoordinator(string configPath, Action<string> showConfigWarning)
         {
             _configPath = string.IsNullOrEmpty(configPath) ? ConfigStore.GetDefaultConfigPath() : configPath;
-            _config = ConfigStore.Load(_configPath);
+            _showConfigWarning = showConfigWarning;
+            string configWarning;
+            _config = ConfigStore.Load(_configPath, out configWarning);
+            if (configWarning != null) _showConfigWarning(configWarning);
+            _needsIconBaseline = _config.KnownIcons.Count == 0;
             _monitors = DesktopMonitor.ReadActive();
 
             _msgWindow = new EnvironmentMessageWindow(this);
@@ -211,15 +229,8 @@ namespace DesktopContainer
                     _desktop.SetDesktopIconSize(_config.DesktopIconSize, _config.AutoDisableSnapToGrid);
                 }
                 _desktop.EnsureDesktopArrangementMode(_config.AutoDisableSnapToGrid);
-                initialIcons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
-                UpdateCachedIconIndices(initialIcons);
+                TryReadDesktopIcons(out initialIcons);
                 _lastMetrics = _desktop.MeasureIconMetrics(initialIcons, _config.DesktopIconSize, _config.IconSpacingPercent, true);
-
-                if (_config.KnownIcons.Count == 0 && initialIcons.Count > 0)
-                {
-                    IconSyncTracker.SeedBaseline(_config, initialIcons);
-                    ConfigStore.Save(_configPath, _config);
-                }
             }
             else
             {
@@ -803,8 +814,8 @@ namespace DesktopContainer
             if (!_desktop.IsAvailable || c == null || c.Icons.Count == 0) return;
             _desktop.EnsureArrangementFlagsIfNeeded(_config.AutoDisableSnapToGrid);
 
-            List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
-            UpdateCachedIconIndices(icons);
+            List<DesktopIconState> icons;
+            if (!TryReadDesktopIcons(out icons)) return;
             _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, false);
 
             Dictionary<string, DesktopIconState> byKey = new Dictionary<string, DesktopIconState>(StringComparer.OrdinalIgnoreCase);
@@ -866,6 +877,7 @@ namespace DesktopContainer
 
             if (!_desktop.IsAvailable)
             {
+                _cachedKeyToIndex.Clear();
                 if (_desktop.RefreshHandles())
                 {
                     int liveSize;
@@ -962,8 +974,8 @@ namespace DesktopContainer
             if (!_desktop.IsAvailable) return;
 
             _desktop.EnsureArrangementFlagsIfNeeded(_config.AutoDisableSnapToGrid);
-            List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
-            UpdateCachedIconIndices(icons);
+            List<DesktopIconState> icons;
+            if (!TryReadDesktopIcons(out icons)) return;
             _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, forceListViewSpacing);
 
             Dictionary<string, int> oldCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -1020,17 +1032,49 @@ namespace DesktopContainer
                 }
             }
 
-            if (plan.ConfigChanged)
+            if (plan.ConfigChanged || _iconConfigChangedOnRead)
             {
                 ConfigStore.Save(_configPath, _config);
+                _iconConfigChangedOnRead = false;
             }
         }
 
         private void RefreshCachedIcons()
         {
-            if (!_desktop.IsAvailable) return;
-            List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
+            List<DesktopIconState> icons;
+            TryReadDesktopIcons(out icons);
+        }
+
+        private bool TryReadDesktopIcons(out List<DesktopIconState> icons)
+        {
+            if (!_desktop.TryReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent, out icons))
+            {
+                _cachedKeyToIndex.Clear();
+                if (!_notifiedIncompleteDesktopRead)
+                {
+                    _notifiedIncompleteDesktopRead = true;
+                    Trace.TraceWarning("Explorer did not provide a complete desktop icon list.");
+                    if (!_disposed)
+                    {
+                        _trayIcon.ShowBalloonTip(5000, "Desktop Container",
+                            "Explorer did not provide a complete icon list. Icon changes are paused until it responds.", ToolTipIcon.Warning);
+                    }
+                }
+                return false;
+            }
+            _notifiedIncompleteDesktopRead = false;
+            _iconConfigChangedOnRead |= IconSyncTracker.MigrateLegacyIconKeys(_config, icons);
+            if (_needsIconBaseline)
+            {
+                _needsIconBaseline = false;
+                if (_config.KnownIcons.Count == 0 && icons.Count > 0)
+                {
+                    IconSyncTracker.SeedBaseline(_config, icons);
+                    _iconConfigChangedOnRead = true;
+                }
+            }
             UpdateCachedIconIndices(icons);
+            return true;
         }
 
         private void UpdateCachedIconIndices(IList<DesktopIconState> icons)
@@ -1292,9 +1336,9 @@ namespace DesktopContainer
             collectItem.Enabled = ContainerLayout.FindFallbackContainer(_config.Containers) != null;
             collectItem.Click += delegate
             {
-                if (_desktop.IsAvailable)
+                List<DesktopIconState> icons;
+                if (TryReadDesktopIcons(out icons))
                 {
-                    List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
                     IconSyncTracker.CollectUnassignedToFallback(_config, icons);
                     RunSync(true);
                     ConfigStore.Save(_configPath, _config);
@@ -1673,9 +1717,9 @@ namespace DesktopContainer
                         ContainerLayout.SetFallbackContainer(_config.Containers, c.Id, true);
                     }
 
-                    if (_desktop.IsAvailable)
+                    List<DesktopIconState> icons;
+                    if (TryReadDesktopIcons(out icons))
                     {
-                        List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
                         for (int i = 0; i < icons.Count; i++)
                         {
                             if (c.Bounds.Contains(icons[i].Center) && !IsIconAssignedAnywhere(icons[i].Key))
@@ -1726,16 +1770,17 @@ namespace DesktopContainer
             }
         }
 
-        private void UnparkAllIconsToDesktop()
+        private void UnparkAllIconsToDesktop(bool resetScroll = true)
         {
-            if (!_desktop.IsAvailable) return;
-            List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
+            List<DesktopIconState> icons;
+            if (!TryReadDesktopIcons(out icons)) return;
             _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, false);
             Dictionary<int, Point> moves = IconSyncTracker.ComputeUnparkOnExitMoves(_config, icons, _lastMetrics);
             foreach (KeyValuePair<int, Point> move in moves)
             {
                 _desktop.SetIconPosition(move.Key, move.Value.X, move.Value.Y);
             }
+            if (!resetScroll) return;
             for (int i = 0; i < _config.Containers.Count; i++)
             {
                 _config.Containers[i].ScrollRow = 0;
@@ -1747,10 +1792,11 @@ namespace DesktopContainer
         {
             if (containerIdx < 0 || containerIdx >= _config.Containers.Count) return;
 
-            if (_desktop.IsAvailable)
+            ContainerModel victim = _config.Containers[containerIdx];
+            if (victim.Icons.Count > 0)
             {
-                ContainerModel victim = _config.Containers[containerIdx];
-                List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
+                List<DesktopIconState> icons;
+                if (!TryReadDesktopIcons(out icons)) return;
                 _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, false);
                 AppConfig single = new AppConfig();
                 single.IconPadding = _config.IconPadding;
@@ -1784,8 +1830,14 @@ namespace DesktopContainer
 
         protected override void ExitThreadCore()
         {
-            DisposeResources();
-            base.ExitThreadCore();
+            try
+            {
+                DisposeResources();
+            }
+            finally
+            {
+                base.ExitThreadCore();
+            }
         }
 
         private void DisposeResources()
@@ -1802,19 +1854,48 @@ namespace DesktopContainer
             _iconResizeSettleTimer.Stop();
             _iconResizeSettleTimer.Dispose();
 
-            if (_desktop.IsAvailable)
+            Exception saveError;
+            try
             {
-                List<DesktopIconState> icons = _desktop.ReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent);
-                _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, false);
-                Dictionary<int, Point> unparkMoves = IconSyncTracker.ComputeUnparkOnExitMoves(_config, icons, _lastMetrics);
-                foreach (KeyValuePair<int, Point> move in unparkMoves)
+                try
                 {
-                    _desktop.SetIconPosition(move.Key, move.Value.X, move.Value.Y);
+                    if (_desktop.IsAvailable)
+                    {
+                        UnparkAllIconsToDesktop(false);
+                    }
+                }
+                finally
+                {
+                    saveError = SaveConfigOnExit();
                 }
             }
+            finally
+            {
+                DisposeDesktopResources();
+            }
 
-            ConfigStore.Save(_configPath, _config);
+            if (saveError != null)
+            {
+                Trace.TraceError("Could not save the Desktop Container layout: {0}", saveError);
+                _showConfigWarning("Could not save your layout before exiting.\n\n" + saveError.Message);
+            }
+        }
 
+        private Exception SaveConfigOnExit()
+        {
+            try
+            {
+                ConfigStore.Save(_configPath, _config);
+                return null;
+            }
+            catch (IOException ex) { return ex; }
+            catch (UnauthorizedAccessException ex) { return ex; }
+            catch (SecurityException ex) { return ex; }
+            catch (SerializationException ex) { return ex; }
+        }
+
+        private void DisposeDesktopResources()
+        {
             for (int i = 0; i < _veils.Count; i++)
             {
                 if (_veils[i].IsHandleCreated)

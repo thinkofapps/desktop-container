@@ -1286,6 +1286,54 @@ namespace DesktopContainer
         private readonly Dictionary<string, int> _missingPolls = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private const int MissingGracePolls = 2;
 
+        internal static bool MigrateLegacyIconKeys(AppConfig config, IList<DesktopIconState> icons)
+        {
+            var labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var existingKeys = new HashSet<string>(config.KnownIcons.Keys, StringComparer.OrdinalIgnoreCase);
+            foreach (ContainerModel container in config.Containers) existingKeys.UnionWith(container.Icons);
+            foreach (DesktopIconState icon in icons)
+            {
+                int count;
+                labelCounts.TryGetValue(icon.Label, out count);
+                labelCounts[icon.Label] = count + 1;
+            }
+
+            var replacements = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DesktopIconState icon in icons)
+            {
+                if (labelCounts[icon.Label] != 1 || existingKeys.Contains(icon.Key) ||
+                    !existingKeys.Contains(icon.Label)) continue;
+
+                // A legacy "Label#n" could refer to a different item with a duplicate label.
+                int suffix = icon.Label.LastIndexOf('#');
+                int occurrence;
+                if (suffix >= 0 && int.TryParse(icon.Label.Substring(suffix + 1), out occurrence) && occurrence > 0) continue;
+
+                replacements.Add(icon.Label, icon.Key);
+                SavedPoint position;
+                if (!config.KnownIcons.TryGetValue(icon.Label, out position))
+                {
+                    position = new SavedPoint(icon.X, icon.Y);
+                }
+                config.KnownIcons.Remove(icon.Label);
+                config.KnownIcons[icon.Key] = position;
+            }
+
+            if (replacements.Count == 0) return false;
+            foreach (ContainerModel container in config.Containers)
+            {
+                for (int i = 0; i < container.Icons.Count; i++)
+                {
+                    string key;
+                    if (container.Icons[i] != null && replacements.TryGetValue(container.Icons[i], out key))
+                    {
+                        container.Icons[i] = key;
+                    }
+                }
+            }
+            return true;
+        }
+
         public SyncPlan Reconcile(AppConfig config, IList<DesktopIconState> currentIcons, IconMetrics metrics, bool forceRepositionAll)
         {
             return Reconcile(config, currentIcons, metrics, forceRepositionAll, null);

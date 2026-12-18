@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -601,15 +602,10 @@ namespace DesktopContainer
             list.Clear();
         }
 
-        public List<DesktopIconState> ReadDesktopIcons()
+        public bool TryReadDesktopIcons(int configuredIconSizePx, int spacingPercent, out List<DesktopIconState> icons)
         {
-            return ReadDesktopIcons(0, 100);
-        }
-
-        public List<DesktopIconState> ReadDesktopIcons(int configuredIconSizePx, int spacingPercent)
-        {
-            List<DesktopIconState> result = new List<DesktopIconState>();
-            if (!IsAvailable) return result;
+            icons = null;
+            if (!IsAvailable) return false;
 
             List<object> comCleanup = new List<object>();
             try
@@ -617,21 +613,24 @@ namespace DesktopContainer
                 IFolderViewCom fv;
                 if (!TryAcquireDesktopFolderView(out fv, comCleanup))
                 {
-                    return result;
+                    return false;
                 }
 
                 int count;
-                if (fv.ItemCount(Win32.SVGIO_ALLVIEW, out count) < 0 || count <= 0 || count > 4096)
+                if (fv.ItemCount(Win32.SVGIO_ALLVIEW, out count) < 0 || count < 0 || count > 4096)
                 {
-                    return result;
+                    return false;
+                }
+                if (count == 0)
+                {
+                    icons = new List<DesktopIconState>();
+                    return true;
                 }
 
                 Guid iidFolder = IID_IShellFolder;
                 object folderObj;
-                if (fv.GetFolder(ref iidFolder, out folderObj) >= 0 && folderObj != null)
-                {
-                    comCleanup.Add(folderObj);
-                }
+                if (fv.GetFolder(ref iidFolder, out folderObj) < 0 || folderObj == null) return false;
+                comCleanup.Add(folderObj);
 
                 int effectiveLogicalSize = configuredIconSizePx;
                 if (effectiveLogicalSize <= 0)
@@ -658,50 +657,35 @@ namespace DesktopContainer
                 int boxH = Math.Max(32, propMetrics.CellHeight - 4);
 
                 List<DesktopIconState> rawItems = new List<DesktopIconState>(count);
-                Dictionary<string, int> labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
                 for (int i = 0; i < count; i++)
                 {
                     IntPtr pidl;
-                    if (fv.Item(i, out pidl) < 0 || pidl == IntPtr.Zero) continue;
+                    if (fv.Item(i, out pidl) < 0 || pidl == IntPtr.Zero) return false;
 
                     try
                     {
-                        string label = ReadPidlDisplayName(folderObj, pidl);
-                        if (string.IsNullOrEmpty(label))
-                        {
-                            label = "Item_" + i;
-                        }
+                        DesktopIconState item = new DesktopIconState();
+                        if (!TryReadItemIdentity(folderObj, pidl, item)) return false;
 
                         Win32.POINT pos;
-                        if (fv.GetItemPosition(pidl, out pos) < 0)
-                        {
-                            continue;
-                        }
+                        if (fv.GetItemPosition(pidl, out pos) < 0 ||
+                            !Win32.ClientToScreen(_hListView, ref pos)) return false;
 
-                        Win32.POINT screenPos = pos;
-                        Win32.ClientToScreen(_hListView, ref screenPos);
-
-                        Rectangle bounds = new Rectangle(screenPos.X + excessInsetX, screenPos.Y + insetY, cellBoxW, boxH);
-                        int itemState = Win32.SendMessage(
+                        IntPtr itemState;
+                        if (Win32.SendMessageTimeout(
                             _hListView,
                             Win32.LVM_GETITEMSTATE,
                             new IntPtr(i),
-                            new IntPtr(Win32.LVIS_SELECTED)).ToInt32();
+                            new IntPtr(Win32.LVIS_SELECTED),
+                            Win32.SMTO_ABORTIFHUNG, 200, out itemState) == IntPtr.Zero) return false;
 
-                        DesktopIconState item = new DesktopIconState();
                         item.Index = i;
-                        item.Label = label;
-                        item.X = screenPos.X;
-                        item.Y = screenPos.Y;
-                        item.Bounds = bounds;
-                        item.IsSelected = (itemState & Win32.LVIS_SELECTED) != 0;
+                        item.X = pos.X;
+                        item.Y = pos.Y;
+                        item.Bounds = new Rectangle(pos.X + excessInsetX, pos.Y + insetY, cellBoxW, boxH);
+                        item.IsSelected = (itemState.ToInt32() & Win32.LVIS_SELECTED) != 0;
                         item.HasSelectionState = true;
                         rawItems.Add(item);
-
-                        int existingCount;
-                        labelCounts.TryGetValue(label, out existingCount);
-                        labelCounts[label] = existingCount + 1;
                     }
                     finally
                     {
@@ -709,50 +693,70 @@ namespace DesktopContainer
                     }
                 }
 
-                Dictionary<string, int> occurrence = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < rawItems.Count; i++)
-                {
-                    DesktopIconState item = rawItems[i];
-                    int totalForLabel = labelCounts[item.Label];
-                    if (totalForLabel <= 1)
-                    {
-                        item.Key = item.Label;
-                    }
-                    else
-                    {
-                        int occ;
-                        occurrence.TryGetValue(item.Label, out occ);
-                        occ++;
-                        occurrence[item.Label] = occ;
-                        item.Key = item.Label + "#" + occ;
-                    }
-                    result.Add(item);
-                }
+                int finalCount;
+                if (fv.ItemCount(Win32.SVGIO_ALLVIEW, out finalCount) < 0 ||
+                    !TryFinalizeIconSnapshot(rawItems, finalCount)) return false;
+                icons = rawItems;
+                return true;
+            }
+            catch (COMException ex)
+            {
+                Trace.TraceWarning("Could not read the desktop icons: {0}", ex.Message);
+                return false;
             }
             finally
             {
                 ReleaseComList(comCleanup);
             }
 
-            return result;
         }
 
-        private static string ReadPidlDisplayName(object parentShellFolder, IntPtr childPidl)
+        internal static bool TryFinalizeIconSnapshot(List<DesktopIconState> items, int expectedCount)
         {
-            if (parentShellFolder == null || childPidl == IntPtr.Zero) return string.Empty;
+            if (items.Count != expectedCount) return false;
+
+            var duplicateKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DesktopIconState item in items)
+            {
+                if (!keys.Add(item.Key)) duplicateKeys.Add(item.Key);
+            }
+            if (duplicateKeys.Count == 0) return true;
+
+            // Hard links share a file ID, but Explorer displays them as separate entries.
+            keys.Clear();
+            foreach (DesktopIconState item in items)
+            {
+                if (duplicateKeys.Contains(item.Key)) item.Key = "shell:" + item.ShellParsingName;
+                if (!keys.Add(item.Key)) return false;
+            }
+            return true;
+        }
+
+        private static bool TryReadItemIdentity(object parentShellFolder, IntPtr childPidl, DesktopIconState item)
+        {
             Guid iidItem = IID_IShellItem;
             IShellItemCom shellItem;
             int hr = Win32.SHCreateItemWithParent(IntPtr.Zero, parentShellFolder, childPidl, ref iidItem, out shellItem);
-            if (hr < 0 || shellItem == null) return string.Empty;
+            if (hr < 0 || shellItem == null) return false;
 
             try
             {
                 string displayName;
-                if (shellItem.GetDisplayName(Win32.SIGDN_NORMALDISPLAY, out displayName) >= 0 && displayName != null)
-                {
-                    return displayName;
-                }
-                return string.Empty;
+                string parsingName;
+                if (shellItem.GetDisplayName(Win32.SIGDN_NORMALDISPLAY, out displayName) < 0 ||
+                    string.IsNullOrEmpty(displayName) ||
+                    shellItem.GetDisplayName(Win32.SIGDN_DESKTOPABSOLUTEPARSING, out parsingName) < 0 ||
+                    string.IsNullOrEmpty(parsingName)) return false;
+
+                item.Label = displayName;
+                item.ShellParsingName = parsingName;
+                string filePath;
+                string fileKey;
+                item.Key = shellItem.GetDisplayName(Win32.SIGDN_FILESYSPATH, out filePath) >= 0 &&
+                    !string.IsNullOrEmpty(filePath) && TryGetFileIconKey(filePath, out fileKey)
+                    ? fileKey : "shell:" + parsingName;
+                return true;
             }
             finally
             {
@@ -760,6 +764,26 @@ namespace DesktopContainer
                 {
                     Marshal.ReleaseComObject(shellItem);
                 }
+            }
+        }
+
+        internal static bool TryGetFileIconKey(string path, out string key)
+        {
+            const uint shareAll = 0x7;
+            const uint openExisting = 3;
+            const uint openDirectoryOrReparsePoint = 0x02200000;
+            const int fileIdInfo = 18;
+            key = null;
+            using (var handle = Win32.CreateFile(path, 0, shareAll, IntPtr.Zero, openExisting,
+                openDirectoryOrReparsePoint, IntPtr.Zero))
+            {
+                Win32.FILE_ID_INFO info;
+                if (handle.IsInvalid || !Win32.GetFileInformationByHandleEx(handle, fileIdInfo,
+                    out info, (uint)Marshal.SizeOf(typeof(Win32.FILE_ID_INFO))) ||
+                    (info.FileIdLow == 0 && info.FileIdHigh == 0)) return false;
+
+                key = string.Format("file:{0:X16}:{1:X16}{2:X16}", info.VolumeSerialNumber, info.FileIdHigh, info.FileIdLow);
+                return true;
             }
         }
 
