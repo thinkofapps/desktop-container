@@ -18,6 +18,8 @@ namespace DesktopContainer
         private readonly List<ContainerForm> _forms = new List<ContainerForm>();
         private readonly List<ContainerVeilForm> _veils = new List<ContainerVeilForm>();
         private readonly HashSet<IntPtr> _containerHandles = new HashSet<IntPtr>();
+        private List<DesktopMonitor> _monitors;
+        private bool _displayChangePending;
 
         private readonly Dictionary<string, int> _cachedKeyToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private IconMetrics _lastMetrics;
@@ -104,7 +106,14 @@ namespace DesktopContainer
             {
                 if (m.Msg == Win32.WM_SETTINGCHANGE || m.Msg == Win32.WM_DISPLAYCHANGE)
                 {
-                    _owner.OnDesktopEnvironmentChanged(m.Msg == Win32.WM_DISPLAYCHANGE);
+                    if (m.Msg == Win32.WM_DISPLAYCHANGE)
+                    {
+                        _owner._displayChangePending = true;
+                    }
+                    else
+                    {
+                        _owner.OnDesktopSettingsChanged();
+                    }
                 }
                 base.WndProc(ref m);
             }
@@ -114,6 +123,7 @@ namespace DesktopContainer
         {
             _configPath = string.IsNullOrEmpty(configPath) ? ConfigStore.GetDefaultConfigPath() : configPath;
             _config = ConfigStore.Load(_configPath);
+            _monitors = DesktopMonitor.ReadActive();
 
             _msgWindow = new EnvironmentMessageWindow(this);
             _menuOwnerForm = new PopupMenuOwnerForm();
@@ -216,7 +226,8 @@ namespace DesktopContainer
                 _lastMetrics = _desktop.MeasureIconMetrics(null, _config.DesktopIconSize, _config.IconSpacingPercent, false);
             }
 
-            if (ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
+            bool appliedMonitor = ApplyPreferredMonitor(_monitors);
+            if (appliedMonitor || ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
             {
                 ConfigStore.Save(_configPath, _config);
             }
@@ -225,7 +236,7 @@ namespace DesktopContainer
 
             if (_desktop.IsAvailable)
             {
-                RunSync(true);
+                RunSync(true, false, !appliedMonitor);
                 UpdateAllFormVisuals();
             }
         }
@@ -846,6 +857,13 @@ namespace DesktopContainer
                 return;
             }
 
+            if (_displayChangePending)
+            {
+                _displayChangePending = false;
+                OnDisplayChanged();
+                return;
+            }
+
             if (!_desktop.IsAvailable)
             {
                 if (_desktop.RefreshHandles())
@@ -939,7 +957,7 @@ namespace DesktopContainer
             RunSync(forceRepositionAll, false);
         }
 
-        private void RunSync(bool forceRepositionAll, bool forceListViewSpacing)
+        private void RunSync(bool forceRepositionAll, bool forceListViewSpacing, bool restoreLooseIcons = true)
         {
             if (!_desktop.IsAvailable) return;
 
@@ -955,7 +973,7 @@ namespace DesktopContainer
             }
 
             Point? recentDropPt = forceRepositionAll ? null : GetActiveRecentUserDropPoint();
-            SyncPlan plan = _syncTracker.Reconcile(_config, icons, _lastMetrics, forceRepositionAll, recentDropPt);
+            SyncPlan plan = _syncTracker.Reconcile(_config, icons, _lastMetrics, forceRepositionAll, recentDropPt, restoreLooseIcons);
 
             if (plan.IconMoves.Count > 0)
             {
@@ -971,7 +989,7 @@ namespace DesktopContainer
                 }
                 if (switchedMode)
                 {
-                    RunSync(true, forceListViewSpacing);
+                    RunSync(true, forceListViewSpacing, restoreLooseIcons);
                     UpdateAllFormVisuals();
                     return;
                 }
@@ -1028,24 +1046,43 @@ namespace DesktopContainer
             }
         }
 
-        private void OnDesktopEnvironmentChanged(bool isDisplayChange)
+        private void OnDesktopSettingsChanged()
         {
-            if (_disposed) return;
+            if (!_disposed && _wallpaper.RefreshIfChanged())
+            {
+                UpdateAllFormVisuals();
+            }
+        }
 
-            bool wpChanged = _wallpaper.RefreshIfChanged();
-            if (isDisplayChange)
+        private void OnDisplayChanged()
+        {
+            List<DesktopMonitor> previousMonitors = _monitors;
+            _monitors = DesktopMonitor.ReadActive();
+            _wallpaper.RefreshIfChanged();
+            if (ApplyPreferredMonitor(previousMonitors) ||
+                ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
             {
-                if (ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
-                {
-                    ConfigStore.Save(_configPath, _config);
-                }
-                UpdateAllFormVisuals();
-                RunSync(true);
+                ConfigStore.Save(_configPath, _config);
             }
-            else if (wpChanged)
+            RunSync(true, false, false);
+            UpdateAllFormVisuals();
+        }
+
+        private bool ApplyPreferredMonitor(IList<DesktopMonitor> sourceMonitors)
+        {
+            DesktopMonitor preferred = DesktopMonitor.GetPreferred(_config, _monitors);
+            return preferred != null && MoveContainersToMonitor(preferred, sourceMonitors);
+        }
+
+        private bool MoveContainersToMonitor(DesktopMonitor monitor, IList<DesktopMonitor> sourceMonitors)
+        {
+            if (DesktopMonitor.TryMoveContainers(_config.Containers, sourceMonitors, monitor.WorkArea))
             {
-                UpdateAllFormVisuals();
+                return true;
             }
+            _trayIcon.ShowBalloonTip(5000, "Container Monitor",
+                "There is not enough room to place all containers on " + monitor.Name + ".", ToolTipIcon.Warning);
+            return false;
         }
 
         private void UpdateAllFormVisuals()
@@ -1247,6 +1284,7 @@ namespace DesktopContainer
                 }
             }
             menu.Items.Add(listMenu);
+            menu.Items.Add(BuildMonitorMenu());
 
             menu.Items.Add(new ToolStripSeparator());
 
@@ -1319,9 +1357,55 @@ namespace DesktopContainer
             }
         }
 
+        private ToolStripMenuItem BuildMonitorMenu()
+        {
+            ToolStripMenuItem menu = new ToolStripMenuItem("Container Monitor");
+            string setupKey = DesktopMonitor.GetSetupKey(_monitors);
+            if (setupKey == null)
+            {
+                menu.DropDownItems.Add(new ToolStripMenuItem("Monitor IDs unavailable for this setup") { Enabled = false });
+                return menu;
+            }
+
+            DesktopMonitor preferred = DesktopMonitor.GetPreferred(_config, _monitors);
+            ToolStripMenuItem automatic = new ToolStripMenuItem("No monitor preference") { Checked = preferred == null };
+            automatic.Click += delegate
+            {
+                if (_config.PreferredMonitorBySetup.Remove(setupKey)) ConfigStore.Save(_configPath, _config);
+            };
+            menu.DropDownItems.Add(automatic);
+            menu.DropDownItems.Add(new ToolStripSeparator());
+
+            foreach (DesktopMonitor monitor in _monitors)
+            {
+                Rectangle area = monitor.WorkArea;
+                string label = string.Format("{0} ({1} x {2} at {3}, {4}){5}", monitor.Name,
+                    area.Width, area.Height, area.Left, area.Top, monitor.IsPrimary ? " - Primary" : "");
+                ToolStripMenuItem item = new ToolStripMenuItem(label) { Checked = monitor == preferred };
+                item.Click += delegate
+                {
+                    if (_displayChangePending)
+                    {
+                        _trayIcon.ShowBalloonTip(5000, "Container Monitor", "Displays have changed. Reopen this menu to select a monitor.", ToolTipIcon.Info);
+                        return;
+                    }
+                    if (!MoveContainersToMonitor(monitor, _monitors)) return;
+                    _config.PreferredMonitorBySetup[setupKey] = monitor.Id;
+                    ConfigStore.Save(_configPath, _config);
+                    RunSync(true, false, false);
+                    UpdateAllFormVisuals();
+                };
+                menu.DropDownItems.Add(item);
+            }
+            return menu;
+        }
+
         private void CreateNewContainerPrompt()
         {
-            Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1280, 720);
+            DesktopMonitor preferred = DesktopMonitor.GetPreferred(_config, _monitors);
+            Screen primary = Screen.PrimaryScreen;
+            Rectangle wa = preferred != null ? preferred.WorkArea :
+                (primary != null ? primary.WorkingArea : new Rectangle(0, 0, 1280, 720));
             int offset = (_config.Containers.Count % 6) * 28;
             Rectangle bounds = new Rectangle(wa.Left + 80 + offset, wa.Top + 80 + offset, 320, 240);
             CreateContainerWithDialog(bounds, "New Container", false);

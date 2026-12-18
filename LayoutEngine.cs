@@ -1296,7 +1296,8 @@ namespace DesktopContainer
             IList<DesktopIconState> currentIcons,
             IconMetrics metrics,
             bool forceRepositionAll,
-            Point? recentDropScreenPt)
+            Point? recentDropScreenPt,
+            bool restoreLooseIcons = true)
         {
             SyncPlan plan = new SyncPlan();
             if (config == null || currentIcons == null) return plan;
@@ -1380,6 +1381,7 @@ namespace DesktopContainer
 
                 if (!isKnown)
                 {
+                    if (forceRepositionAll && !restoreLooseIcons) continue;
                     anyNewIconAdded = true;
                     if (containerAtDrop != null)
                     {
@@ -1487,6 +1489,16 @@ namespace DesktopContainer
                     DesktopIconState icon = currentIcons[i];
                     if (assignedMap.ContainsKey(icon.Key)) continue;
                     SavedPoint saved;
+                    if (!restoreLooseIcons)
+                    {
+                        if (!ContainerLayout.IsParkedPosition(icon.X, icon.Y) &&
+                            (!config.KnownIcons.TryGetValue(icon.Key, out saved) || saved.X != icon.X || saved.Y != icon.Y))
+                        {
+                            config.KnownIcons[icon.Key] = new SavedPoint(icon.X, icon.Y);
+                            plan.ConfigChanged = true;
+                        }
+                        continue;
+                    }
                     if (config.KnownIcons.TryGetValue(icon.Key, out saved) && !ContainerLayout.IsParkedPosition(saved.X, saved.Y))
                     {
                         if (Math.Abs(icon.X - saved.X) > 2 || Math.Abs(icon.Y - saved.Y) > 2)
