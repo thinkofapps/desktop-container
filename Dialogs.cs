@@ -186,6 +186,7 @@ namespace DesktopContainer
         private readonly CheckBox _snapCheck;
         private readonly NumericUpDown _snapNumeric;
         private readonly Button _snapDefaultBtn;
+        private readonly CheckBox _resizeInIconStepsCheck;
         private readonly CheckBox _autoExpandCheck;
         private readonly CheckBox _lockLayoutCheck;
         private readonly CheckBox _autoDisableGridCheck;
@@ -331,6 +332,12 @@ namespace DesktopContainer
             set { _snapNumeric.Value = Math.Max(1, Math.Min(200, value)); }
         }
 
+        public bool ResizeInIconSteps
+        {
+            get { return _resizeInIconStepsCheck.Checked; }
+            set { _resizeInIconStepsCheck.Checked = value; }
+        }
+
         public bool AutoExpandContainers
         {
             get { return _autoExpandCheck.Checked; }
@@ -371,7 +378,7 @@ namespace DesktopContainer
             ShowInTaskbar = true;
             StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
-            ClientSize = new Size(444, 616);
+            ClientSize = new Size(444, 644);
             BackColor = Color.FromArgb(32, 32, 36);
             ForeColor = Color.FromArgb(242, 244, 248);
             Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
@@ -597,7 +604,7 @@ namespace DesktopContainer
             appearanceCard.Controls.Add(_hideOnHoverCheck);
 
             // --- Card 2: Layout & Behavior ---
-            Panel behaviorCard = CreateCardPanel(new Rectangle(16, 314, 412, 246), cardBg, cardBorder);
+            Panel behaviorCard = CreateCardPanel(new Rectangle(16, 314, 412, 274), cardBg, cardBorder);
             Controls.Add(behaviorCard);
 
             Label behHeader = new Label();
@@ -656,38 +663,45 @@ namespace DesktopContainer
             gapNote.AutoSize = true;
             behaviorCard.Controls.Add(gapNote);
 
+            _resizeInIconStepsCheck = new CheckBox();
+            _resizeInIconStepsCheck.Text = "Resize containers in whole icon rows and columns";
+            _resizeInIconStepsCheck.Checked = cfg.ResizeInIconSteps;
+            _resizeInIconStepsCheck.Location = new Point(16, 124);
+            _resizeInIconStepsCheck.AutoSize = true;
+            behaviorCard.Controls.Add(_resizeInIconStepsCheck);
+
             _autoExpandCheck = new CheckBox();
             _autoExpandCheck.Text = "Auto-expand containers (instead of scrolling)";
             _autoExpandCheck.Checked = cfg.AutoExpandContainers;
-            _autoExpandCheck.Location = new Point(16, 124);
+            _autoExpandCheck.Location = new Point(16, 152);
             _autoExpandCheck.AutoSize = true;
             behaviorCard.Controls.Add(_autoExpandCheck);
 
             _lockLayoutCheck = new CheckBox();
             _lockLayoutCheck.Text = "Lock container positions and sizes";
             _lockLayoutCheck.Checked = cfg.LockLayout;
-            _lockLayoutCheck.Location = new Point(16, 152);
+            _lockLayoutCheck.Location = new Point(16, 180);
             _lockLayoutCheck.AutoSize = true;
             behaviorCard.Controls.Add(_lockLayoutCheck);
 
             _autoDisableGridCheck = new CheckBox();
             _autoDisableGridCheck.Text = "Auto-disable Windows desktop snap-to-grid";
             _autoDisableGridCheck.Checked = cfg.AutoDisableSnapToGrid;
-            _autoDisableGridCheck.Location = new Point(16, 180);
+            _autoDisableGridCheck.Location = new Point(16, 208);
             _autoDisableGridCheck.AutoSize = true;
             behaviorCard.Controls.Add(_autoDisableGridCheck);
 
             _startOnLoginCheck = new CheckBox();
             _startOnLoginCheck.Text = "Start Desktop Container when I sign in to Windows";
             _startOnLoginCheck.Checked = cfg.StartOnWindowsLogin;
-            _startOnLoginCheck.Location = new Point(16, 208);
+            _startOnLoginCheck.Location = new Point(16, 236);
             _startOnLoginCheck.AutoSize = true;
             behaviorCard.Controls.Add(_startOnLoginCheck);
 
             // --- Footer Buttons ---
             Button resetBtn = new Button();
             resetBtn.Text = "Reset Defaults";
-            resetBtn.Location = new Point(16, 573);
+            resetBtn.Location = new Point(16, 601);
             resetBtn.Size = new Size(118, 30);
             resetBtn.FlatStyle = FlatStyle.Flat;
             resetBtn.FlatAppearance.BorderColor = cardBorder;
@@ -699,7 +713,7 @@ namespace DesktopContainer
             Button okBtn = new Button();
             okBtn.Text = "Save";
             okBtn.DialogResult = DialogResult.OK;
-            okBtn.Location = new Point(250, 573);
+            okBtn.Location = new Point(250, 601);
             okBtn.Size = new Size(86, 30);
             okBtn.FlatStyle = FlatStyle.Flat;
             okBtn.FlatAppearance.BorderSize = 0;
@@ -710,7 +724,7 @@ namespace DesktopContainer
             Button cancelBtn = new Button();
             cancelBtn.Text = "Cancel";
             cancelBtn.DialogResult = DialogResult.Cancel;
-            cancelBtn.Location = new Point(342, 573);
+            cancelBtn.Location = new Point(342, 601);
             cancelBtn.Size = new Size(86, 30);
             cancelBtn.FlatStyle = FlatStyle.Flat;
             cancelBtn.FlatAppearance.BorderColor = cardBorder;
@@ -760,6 +774,7 @@ namespace DesktopContainer
                 RaiseLivePreview();
             };
             _snapNumeric.ValueChanged += delegate { RaiseLivePreview(); };
+            _resizeInIconStepsCheck.CheckedChanged += delegate { RaiseLivePreview(); };
             _autoExpandCheck.CheckedChanged += delegate { RaiseLivePreview(); };
             _lockLayoutCheck.CheckedChanged += delegate { RaiseLivePreview(); };
             _autoDisableGridCheck.CheckedChanged += delegate { RaiseLivePreview(); };
@@ -885,6 +900,7 @@ namespace DesktopContainer
             _hideOnHoverCheck.Checked = true;
             _snapCheck.Checked = true;
             _snapNumeric.Value = 10;
+            _resizeInIconStepsCheck.Checked = false;
             _autoExpandCheck.Checked = false;
             _lockLayoutCheck.Checked = false;
             _autoDisableGridCheck.Checked = true;
@@ -912,6 +928,7 @@ namespace DesktopContainer
             target.HideVeilOnHover = HideVeilOnHover;
             target.SnapContainers = SnapContainers;
             target.SnapDistance = SnapDistance;
+            target.ResizeInIconSteps = ResizeInIconSteps;
             target.AutoExpandContainers = AutoExpandContainers;
             target.LockLayout = LockLayout;
             target.AutoDisableSnapToGrid = AutoDisableSnapToGrid;

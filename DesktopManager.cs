@@ -602,9 +602,10 @@ namespace DesktopContainer
             list.Clear();
         }
 
-        public bool TryReadDesktopIcons(int configuredIconSizePx, int spacingPercent, out List<DesktopIconState> icons)
+        public bool TryReadDesktopIcons(int configuredIconSizePx, int spacingPercent, out List<DesktopIconState> icons, out IconMetrics metrics)
         {
             icons = null;
+            metrics = default(IconMetrics);
             if (!IsAvailable) return false;
 
             List<object> comCleanup = new List<object>();
@@ -615,6 +616,22 @@ namespace DesktopContainer
                 {
                     return false;
                 }
+
+                int logicalSize = configuredIconSizePx;
+                IFolderView2Com fv2 = fv as IFolderView2Com;
+                int viewMode;
+                int liveSize;
+                if (fv2 != null && fv2.GetViewModeAndIconSize(out viewMode, out liveSize) >= 0 &&
+                    liveSize >= 16 && liveSize <= 256)
+                {
+                    logicalSize = liveSize;
+                }
+
+                Size nativeSpacing;
+                if (!TryReadNativeIconSpacing(out nativeSpacing)) return false;
+                metrics = ContainerLayout.FitNativeIconSpacing(
+                    ContainerLayout.ComputeProportionalIconMetrics(logicalSize, Win32.GetDpiScaleForWindow(_hListView), spacingPercent),
+                    nativeSpacing);
 
                 int count;
                 if (fv.ItemCount(Win32.SVGIO_ALLVIEW, out count) < 0 || count < 0 || count > 4096)
@@ -631,30 +648,6 @@ namespace DesktopContainer
                 object folderObj;
                 if (fv.GetFolder(ref iidFolder, out folderObj) < 0 || folderObj == null) return false;
                 comCleanup.Add(folderObj);
-
-                int effectiveLogicalSize = configuredIconSizePx;
-                if (effectiveLogicalSize <= 0)
-                {
-                    IFolderView2Com fv2 = fv as IFolderView2Com;
-                    int vm;
-                    int liveSz;
-                    if (fv2 != null && fv2.GetViewModeAndIconSize(out vm, out liveSz) >= 0 && liveSz >= 16 && liveSz <= 256)
-                    {
-                        effectiveLogicalSize = liveSz;
-                    }
-                    else
-                    {
-                        effectiveLogicalSize = 48;
-                    }
-                }
-
-                double dpiScale = Win32.GetDpiScaleForWindow(_hListView);
-                IconMetrics propMetrics = ContainerLayout.ComputeProportionalIconMetrics(effectiveLogicalSize, dpiScale, spacingPercent);
-                int excessInsetX;
-                int insetY;
-                MeasureLiveListViewIconInsets(propMetrics, dpiScale, out excessInsetX, out insetY);
-                int cellBoxW = Math.Max(28, propMetrics.CellWidth);
-                int boxH = Math.Max(32, propMetrics.CellHeight - 4);
 
                 List<DesktopIconState> rawItems = new List<DesktopIconState>(count);
                 for (int i = 0; i < count; i++)
@@ -682,7 +675,8 @@ namespace DesktopContainer
                         item.Index = i;
                         item.X = pos.X;
                         item.Y = pos.Y;
-                        item.Bounds = new Rectangle(pos.X + excessInsetX, pos.Y + insetY, cellBoxW, boxH);
+                        item.Bounds = new Rectangle(pos.X + metrics.ListViewInsetX, pos.Y + metrics.ListViewInsetY,
+                            metrics.CellWidth, Math.Max(32, metrics.CellHeight - 4));
                         item.IsSelected = (itemState.ToInt32() & Win32.LVIS_SELECTED) != 0;
                         item.HasSelectionState = true;
                         rawItems.Add(item);
@@ -978,66 +972,20 @@ namespace DesktopContainer
             return applied;
         }
 
-        public void ApplyDesktopIconSpacing(int cellWidth, int cellHeight, bool forceApply)
+        private bool TryReadNativeIconSpacing(out Size spacing)
         {
-            // Intentionally do not send LVM_SETICONSPACING to Explorer's desktop SysListView32:
-            // mutating global ListView icon spacing causes comctl32 / CDefView to rescale and displace
-            // existing desktop icons between sync polls. Container icon spacing is positioned directly
-            // with 1px precision via LVM_SETITEMPOSITION while Auto-Arrange and Snap-to-Grid are off.
-        }
-
-        public IconMetrics MeasureIconMetrics(IList<DesktopIconState> currentIcons)
-        {
-            return MeasureIconMetrics(currentIcons, 0, 100, false);
-        }
-
-        public IconMetrics MeasureIconMetrics(IList<DesktopIconState> currentIcons, int configuredIconSizePx, int spacingPercent, bool forceApplyListViewSpacing)
-        {
-            int effectiveLogicalSize = configuredIconSizePx;
-            if (effectiveLogicalSize <= 0)
+            // Setting native spacing can move loose desktop icons and interfere with dragging.
+            IntPtr result;
+            if (Win32.SendMessageTimeout(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero,
+                Win32.SMTO_ABORTIFHUNG, 200, out result) == IntPtr.Zero)
             {
-                int liveSize;
-                if (IsAvailable && TryGetDesktopIconSize(out liveSize))
-                {
-                    effectiveLogicalSize = liveSize;
-                }
-                else
-                {
-                    effectiveLogicalSize = 48;
-                }
+                spacing = Size.Empty;
+                return false;
             }
 
-            double dpiScale = IsAvailable ? Win32.GetDpiScaleForWindow(_hListView) : 1.0;
-            IconMetrics metrics = ContainerLayout.ComputeProportionalIconMetrics(effectiveLogicalSize, dpiScale, spacingPercent);
-
-            if (IsAvailable)
-            {
-                int insetX;
-                int insetY;
-                MeasureLiveListViewIconInsets(metrics, dpiScale, out insetX, out insetY);
-                metrics.ListViewInsetX = insetX;
-                metrics.ListViewInsetY = insetY;
-            }
-
-            return metrics;
-        }
-
-        private void MeasureLiveListViewIconInsets(IconMetrics propMetrics, double dpiScale, out int insetX, out int insetY)
-        {
-            int targetCellW = Math.Max(28, propMetrics.CellWidth);
-            int actualSpacingX = targetCellW;
-            if (IsAvailable)
-            {
-                int rawSpacing = Win32.SendMessage(_hListView, Win32.LVM_GETITEMSPACING, IntPtr.Zero, IntPtr.Zero).ToInt32();
-                int sx = rawSpacing & 0xFFFF;
-                if (sx > targetCellW && sx <= 400)
-                {
-                    actualSpacingX = sx;
-                }
-            }
-            // Only subtract excess Explorer cell width beyond our proportional cellW, preserving the icon's own label/hover-box margin
-            insetX = Math.Max(0, (actualSpacingX - targetCellW) / 2);
-            insetY = 0;
+            int packed = unchecked((int)result.ToInt64());
+            spacing = new Size(packed & 0xffff, (packed >> 16) & 0xffff);
+            return spacing.Width > 0 && spacing.Height > 0;
         }
 
         public void Dispose()

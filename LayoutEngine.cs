@@ -16,6 +16,7 @@ namespace DesktopContainer
         public const int ScrollBarWidth = 8;
         public const int MinContainerGap = 5;
         public const int FrameBorderThickness = 6;
+        private const int ScrollBarGutter = ScrollBarWidth + 4;
 
         public static IconMetrics ComputeProportionalIconMetrics(int logicalIconSizePx, double dpiScale, int spacingPercent)
         {
@@ -45,15 +46,21 @@ namespace DesktopContainer
             return m;
         }
 
+        internal static IconMetrics FitNativeIconSpacing(IconMetrics metrics, Size nativeSpacing)
+        {
+            metrics.CellWidth = Math.Max(metrics.CellWidth, nativeSpacing.Width);
+            metrics.CellHeight = Math.Max(metrics.CellHeight, nativeSpacing.Height);
+            metrics.AnchorOffsetX = (metrics.CellWidth - metrics.PhysicalIconSize) / 2;
+            // Explorer positions the image, not the left edge of its centered label cell.
+            metrics.ListViewInsetX = -metrics.AnchorOffsetX;
+            return metrics;
+        }
+
         public const int LeftBorderStrokeInset = 2;
 
         public static int ComputeLeftCellMargin(int pad)
         {
-            int clampedPad = Math.Max(4, pad);
-            // proportional clearance
-            // return FrameBorderThickness + Math.Max(4, (clampedPad + 1) / 2);
-            // fixed clearance
-            return FrameBorderThickness + 20;
+            return FrameBorderThickness + 8;
         }
 
         public static int ComputeEffectiveIconPadding(int basePadding, int logicalIconSizePx, int spacingPercent)
@@ -66,7 +73,7 @@ namespace DesktopContainer
             int logical = logicalIconSizePx > 0 ? Math.Max(16, Math.Min(256, logicalIconSizePx)) : 48;
             int pct = spacingPercent > 0 ? Math.Max(60, Math.Min(160, spacingPercent)) : 100;
             // Match the proportional icon gap (e.g. 24px -> 10px, 32px -> 12px, 48px -> 14px, 64px -> 18px, 96px -> 24px)
-            double baseAtSize = 6.0 + logical * 0.18;
+            double baseAtSize = 4.0 + logical * 0.18;
             double userScale = (padBase / 12.0) * (pct / 100.0);
             int scaled = (int)Math.Round(baseAtSize * userScale);
             return Math.Max(4, Math.Min(32, scaled));
@@ -277,14 +284,14 @@ namespace DesktopContainer
 
             int usableWidth = Math.Max(cellW, container.Width - edgeMargin * 2);
             int cols = Math.Max(1, usableWidth / cellW);
-            int interiorHeight = Math.Max(0, container.Height - TitleBarHeight - pad - FrameBorderThickness);
+            int interiorHeight = Math.Max(0, container.Height - GetGridVerticalInsets(pad));
             int visibleRows = Math.Max(1, interiorHeight / cellH);
 
             int totalRows = iconCount > 0 ? (iconCount + cols - 1) / cols : 0;
 
             if (totalRows > visibleRows)
             {
-                int usableWidthWithBar = Math.Max(cellW, container.Width - edgeMargin * 2 - ScrollBarWidth - 4);
+                int usableWidthWithBar = Math.Max(cellW, container.Width - edgeMargin * 2 - ScrollBarGutter);
                 cols = Math.Max(1, usableWidthWithBar / cellW);
                 totalRows = iconCount > 0 ? (iconCount + cols - 1) / cols : 0;
             }
@@ -373,7 +380,7 @@ namespace DesktopContainer
             int cellH = Math.Max(32, metrics.CellHeight);
             if (container != null && container.Icons != null && container.Icons.Count > 0)
             {
-                return Math.Max(MinContainerHeight, TitleBarHeight + pad + cellH + FrameBorderThickness);
+                return Math.Max(MinContainerHeight, GetGridVerticalInsets(pad) + cellH);
             }
             return MinContainerHeight;
         }
@@ -390,7 +397,12 @@ namespace DesktopContainer
             int cols = Math.Max(1, usableWidth / cellW);
             int rows = iconCount > 0 ? (iconCount + cols - 1) / cols : 0;
 
-            return Math.Max(MinContainerHeight, TitleBarHeight + pad + FrameBorderThickness + rows * cellH);
+            return Math.Max(MinContainerHeight, GetGridVerticalInsets(pad) + rows * cellH);
+        }
+
+        private static int GetGridVerticalInsets(int pad)
+        {
+            return TitleBarHeight + pad + FrameBorderThickness;
         }
 
         public static bool EnsureContainerFitsIcons(ContainerModel container, IconMetrics metrics, int padding, bool autoExpand)
@@ -672,7 +684,8 @@ namespace DesktopContainer
             bool autoExpand,
             IList<Rectangle> desktopAreas,
             bool snapEnabled,
-            int snapDistance)
+            int snapDistance,
+            bool resizeInIconSteps = false)
         {
             string selfId = self != null ? self.Id : null;
             Point center = new Point(startBounds.X + startBounds.Width / 2, startBounds.Y + startBounds.Height / 2);
@@ -688,7 +701,29 @@ namespace DesktopContainer
             int top = moveT ? startBounds.Top + dy : startBounds.Top;
             int bottom = moveB ? startBounds.Bottom + dy : startBounds.Bottom;
 
-            if (snapEnabled && snapDistance > 0)
+            int minW = ComputeRequiredWidth(self, metrics, padding);
+            int baseMinH = ComputeSingleRowMinHeight(self, metrics, padding);
+            bool stepWidth = resizeInIconSteps && dx != 0 && (moveL || moveR);
+            bool stepHeight = resizeInIconSteps && dy != 0 && (moveT || moveB);
+            // Reserve the scrollbar gutter in scrolling mode so each width step fits a full column even when rows overflow.
+            int widthInsets = ComputeLeftCellMargin(Math.Max(4, padding)) * 2 + (autoExpand ? 0 : ScrollBarGutter);
+            int heightInsets = GetGridVerticalInsets(Math.Max(4, padding));
+            int cellW = Math.Max(28, metrics.CellWidth);
+            int cellH = Math.Max(32, metrics.CellHeight);
+            if (stepWidth)
+            {
+                int width = SnapGridSize(right - left, minW, widthInsets, cellW);
+                if (moveL) left = right - width;
+                else right = left + width;
+            }
+            if (stepHeight)
+            {
+                int height = SnapGridSize(bottom - top, baseMinH, heightInsets, cellH);
+                if (moveT) top = bottom - height;
+                else bottom = top + height;
+            }
+
+            if (!resizeInIconSteps && snapEnabled && snapDistance > 0)
             {
                 if (moveL) left = SnapEdgeX(left, true, containers, selfId, area, snapDistance);
                 if (moveR) right = SnapEdgeX(right, false, containers, selfId, area, snapDistance);
@@ -701,9 +736,6 @@ namespace DesktopContainer
             if (moveR) right = Math.Min(area.Right, right);
             if (moveT) top = Math.Max(area.Top, top);
             if (moveB) bottom = Math.Min(area.Bottom, bottom);
-
-            int minW = ComputeRequiredWidth(self, metrics, padding);
-            int baseMinH = ComputeSingleRowMinHeight(self, metrics, padding);
 
             if (right - left < minW)
             {
@@ -764,6 +796,19 @@ namespace DesktopContainer
                 else bottom = top + baseMinH;
             }
 
+            if (stepWidth)
+            {
+                int width = FitGridSize(right - left, minW, widthInsets, cellW);
+                if (moveL) left = right - width;
+                else right = left + width;
+            }
+            if (stepHeight)
+            {
+                int height = FitGridSize(bottom - top, baseMinH, heightInsets, cellH);
+                if (moveT) top = bottom - height;
+                else bottom = top + height;
+            }
+
             if (autoExpand && self != null)
             {
                 int reqH = ComputeRequiredHeight(self, right - left, metrics, padding);
@@ -801,6 +846,20 @@ namespace DesktopContainer
                 return candidate;
             }
             return currentValid;
+        }
+
+        private static int SnapGridSize(int requested, int minimum, int insets, int cellSize)
+        {
+            int minCells = Math.Max(1, (int)Math.Ceiling((minimum - insets) / (double)cellSize));
+            int cells = (int)Math.Round((requested - insets) / (double)cellSize, MidpointRounding.AwayFromZero);
+            return insets + Math.Max(minCells, cells) * cellSize;
+        }
+
+        private static int FitGridSize(int available, int minimum, int insets, int cellSize)
+        {
+            int cells = (available - insets) / cellSize;
+            int size = insets + cells * cellSize;
+            return cells > 0 && size >= minimum ? size : available;
         }
 
         private static Rectangle SnapMoveRect(Rectangle raw, IList<ContainerModel> containers, string selfId, Rectangle area, int snapDist)
@@ -1091,8 +1150,7 @@ namespace DesktopContainer
             int cellW = Math.Max(28, metrics.CellWidth);
             int cellH = Math.Max(32, metrics.CellHeight);
 
-            // Anchor the icon cell grid at the top-left of the container interior with full frame-border + label clearance,
-            // compensating only for any excess Explorer cell width beyond our proportional cellW.
+            // Convert the padded grid origin to the coordinates Explorer uses to position images.
             int startX = container.X + leftMargin - metrics.ListViewInsetX;
             int startY = container.Y + TitleBarHeight + pad - metrics.ListViewInsetY;
             Point parkPt = GetParkPosition();
@@ -1409,7 +1467,7 @@ namespace DesktopContainer
             }
 
             ContainerModel fallbackContainer = ContainerLayout.FindFallbackContainer(config.Containers);
-            int effectiveIconSize = config.DesktopIconSize > 0 ? config.DesktopIconSize : metrics.LogicalIconSize;
+            int effectiveIconSize = metrics.LogicalIconSize > 0 ? metrics.LogicalIconSize : config.DesktopIconSize;
             int effectivePad = ContainerLayout.ComputeEffectiveIconPadding(config.IconPadding, effectiveIconSize, config.IconSpacingPercent);
             List<PendingContainerDrop> pendingDrops = new List<PendingContainerDrop>();
             List<MovedKnownIcon> movedCandidates = new List<MovedKnownIcon>();
@@ -1571,7 +1629,7 @@ namespace DesktopContainer
                 currentByKey[currentIcons[i].Key] = currentIcons[i];
             }
 
-            int effectiveUnparkSize = config.DesktopIconSize > 0 ? config.DesktopIconSize : metrics.LogicalIconSize;
+            int effectiveUnparkSize = metrics.LogicalIconSize > 0 ? metrics.LogicalIconSize : config.DesktopIconSize;
             int pad = ContainerLayout.ComputeEffectiveIconPadding(config.IconPadding, effectiveUnparkSize, config.IconSpacingPercent);
             int cellW = Math.Max(28, metrics.CellWidth);
             int cellH = Math.Max(32, metrics.CellHeight);

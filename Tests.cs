@@ -52,6 +52,7 @@ namespace DesktopContainer.Tests
             TestScrollableOffscreenHiding();
             TestAutoFitAndExpand();
             TestSnappingDesktopBoundsAndMinimumGap();
+            TestResizeInIconSteps();
             TestClickThroughVeilAndHollowFrame();
             TestWallpaperExactSlicePainting();
             TestContainerVsGlobalMenus();
@@ -275,28 +276,45 @@ namespace DesktopContainer.Tests
 
             int[] testWidths = new int[] { 180, 237, 319, 480 };
             int[] testIconSizes = new int[] { 24, 32, 48, 96 };
+            int[] nativePitches = new int[] { 67, 75, 91, 139 };
             for (int si = 0; si < testIconSizes.Length; si++)
             {
                 int sz = testIconSizes[si];
                 int padForSize = ContainerLayout.ComputeEffectiveIconPadding(12, sz, 100);
-                int expectedLeftCellMargin = ContainerLayout.ComputeLeftCellMargin(padForSize);
-                IconMetrics mWithWideExplorerCell = ContainerLayout.ComputeProportionalIconMetrics(sz, 1.0, 100);
-                mWithWideExplorerCell.ListViewInsetX = Math.Max(0, (112 - mWithWideExplorerCell.CellWidth) / 2); // Excess Explorer cell width beyond CellWidth
-                mWithWideExplorerCell.ListViewInsetY = 0;
+                int nativePitch = nativePitches[si];
+                int labelOverhang = (nativePitch - sz) / 2;
+                IconMetrics requested = ContainerLayout.ComputeProportionalIconMetrics(sz, 1.0, 60);
+                IconMetrics live = ContainerLayout.FitNativeIconSpacing(requested, new Size(nativePitch, nativePitch));
 
                 for (int wi = 0; wi < testWidths.Length; wi++)
                 {
                     c.Width = testWidths[wi];
-                    Dictionary<string, Point> anchored = ContainerLayout.ComputeContainerIconSlots(c, mWithWideExplorerCell, padForSize);
-                    int cellLeft = anchored["A.txt"].X + mWithWideExplorerCell.ListViewInsetX;
-                    int cellTop = anchored["A.txt"].Y + mWithWideExplorerCell.ListViewInsetY;
-                    int leftCellMargin = cellLeft - c.X;
-                    int topCellGap = cellTop - (c.Y + ContainerLayout.TitleBarHeight);
-                    AssertEqual(expectedLeftCellMargin, leftCellMargin, "Cell left margin stays anchored at top-left at size " + sz + " width " + c.Width);
-                    AssertTrue(cellLeft >= c.X + ContainerLayout.FrameBorderThickness + 4, "Icon cell & label clear the 6px container border cleanly");
-                    AssertEqual(padForSize, topCellGap, "Top cell gap matches exact pad at size " + sz + " width " + c.Width);
+                    Dictionary<string, Point> anchored = ContainerLayout.ComputeContainerIconSlots(c, live, padForSize);
+                    int labelLeft = anchored["A.txt"].X - labelOverhang;
+                    AssertEqual(ContainerLayout.ComputeLeftCellMargin(padForSize), labelLeft - c.X,
+                        "Native label honors the configured left margin at size " + sz + " width " + c.Width);
+                    AssertEqual(padForSize, anchored["A.txt"].Y - (c.Y + ContainerLayout.TitleBarHeight), "Top gap matches padding at size " + sz);
+
+                    if (c.Width == 480)
+                    {
+                        AssertEqual(nativePitch, anchored["B.txt"].X - anchored["A.txt"].X,
+                            "Tight slots use the smallest pitch that fits adjacent native labels at size " + sz);
+                        int sameRow = 0;
+                        while (sameRow < c.Icons.Count && anchored[c.Icons[sameRow]].Y == anchored["A.txt"].Y) sameRow++;
+                        if (sameRow < c.Icons.Count)
+                        {
+                            AssertTrue(anchored[c.Icons[sameRow]].Y - anchored["A.txt"].Y >= nativePitch,
+                                "Wrapped labels have enough room before the next row at size " + sz);
+                        }
+                    }
                 }
             }
+
+            IconMetrics roomy = ContainerLayout.ComputeProportionalIconMetrics(32, 1.0, 160);
+            IconMetrics roomyLive = ContainerLayout.FitNativeIconSpacing(roomy, new Size(75, 75));
+            Dictionary<string, Point> roomySlots = ContainerLayout.ComputeContainerIconSlots(c, roomyLive, 12);
+            AssertEqual(roomy.CellWidth, roomySlots["B.txt"].X - roomySlots["A.txt"].X,
+                "A requested wide gap is preserved above the native label minimum");
         }
 
         private static void TestIconSyncAndFallbackRouting()
@@ -579,6 +597,7 @@ namespace DesktopContainer.Tests
                 AppConfig upgraded = ConfigStore.Load(tempLegacy);
                 AssertTrue(upgraded.SnapContainers, "Upgraded legacy JSON defaults SnapContainers=true");
                 AssertEqual(10, upgraded.SnapDistance, "Upgraded legacy JSON defaults SnapDistance=10");
+                AssertTrue(!upgraded.ResizeInIconSteps, "Legacy layouts keep their existing resize behavior");
             }
             finally
             {
@@ -638,6 +657,60 @@ namespace DesktopContainer.Tests
             AssertTrue(sanitized, "SanitizeContainerPlacements reports adjustment");
             AssertTrue(o1.X >= 0 && o1.Y >= 0, "o1 moved inside desktop");
             AssertTrue(!ContainerLayout.ViolatesGap(o1.Bounds, o2.Bounds, 5), "Sanitized containers respect 5px minimum gap");
+        }
+
+        private static void TestResizeInIconSteps()
+        {
+            const int pad = 12;
+            IconMetrics metrics = new IconMetrics { CellWidth = 72, CellHeight = 80 };
+            int widthInsets = ContainerLayout.ComputeLeftCellMargin(pad) * 2 + ContainerLayout.ScrollBarWidth + 4;
+            int heightInsets = ContainerLayout.TitleBarHeight + pad + ContainerLayout.FrameBorderThickness;
+            ContainerModel box = new ContainerModel
+            {
+                X = -450, Y = 120, Width = widthInsets + 2 * metrics.CellWidth, Height = heightInsets + 2 * metrics.CellHeight
+            };
+            for (int i = 0; i < 10; i++) box.Icons.Add("icon" + i);
+            Rectangle start = box.Bounds;
+            Rectangle[] desktop = { new Rectangle(-1000, 0, 1600, 800) };
+
+            Rectangle unchanged = ContainerLayout.ResolveResizeBounds(
+                start, start, HitZone.ResizeBottomRight, 20, 20, box, null, metrics, pad, false, desktop, true, 10, true);
+            AssertEqual(start, unchanged, "Sub-cell drags do not trigger pixel snapping");
+
+            Rectangle resized = ContainerLayout.ResolveResizeBounds(
+                start, start, HitZone.ResizeTopLeft, -80, -100, box, null, metrics, pad, false, desktop, false, 10, true);
+            AssertEqual(new Rectangle(start.X - 72, start.Y - 80, start.Width + 72, start.Height + 80), resized,
+                "Top-left resize adds a cell each way and anchors the opposite corner");
+            box.X = resized.X;
+            box.Y = resized.Y;
+            box.Width = resized.Width;
+            box.Height = resized.Height;
+            ContainerGridInfo grid = ContainerLayout.ComputeContainerGridInfo(box, metrics, pad, false);
+            AssertTrue(grid.HasOverflow, "The resized grid still needs a scrollbar");
+            AssertEqual(3, grid.Columns, "A width step fits a full third column");
+            AssertEqual(3, grid.VisibleRows, "A height step fits a full third row");
+
+            box.X = start.X;
+            box.Y = start.Y;
+            box.Width = start.Width;
+            box.Height = start.Height;
+            ContainerModel neighbor = new ContainerModel { X = start.Right + 94, Y = start.Top, Width = 180, Height = 180 };
+            Rectangle blocked = ContainerLayout.ResolveResizeBounds(
+                start, start, HitZone.ResizeRight, 300, 0, box, new[] { box, neighbor }, metrics, pad, false, desktop, true, 10, true);
+            AssertEqual(start.Width + 72, blocked.Width, "Resize stops at the last full cell before a neighbor");
+            AssertTrue(!ContainerLayout.ViolatesGap(blocked, neighbor.Bounds, ContainerLayout.MinContainerGap),
+                "Whole-cell resize preserves the minimum gap");
+
+            Rectangle[] narrowDesktop = { Rectangle.FromLTRB(-1000, 0, start.Right + 94, 800) };
+            Rectangle atDesktopEdge = ContainerLayout.ResolveResizeBounds(
+                start, start, HitZone.ResizeRight, 300, 0, box, null, metrics, pad, false, narrowDesktop, false, 10, true);
+            AssertEqual(start.Width + 72, atDesktopEdge.Width, "Resize stops at the last full cell before the desktop edge");
+
+            Rectangle autoStart = new Rectangle(start.X, start.Y, widthInsets - ContainerLayout.ScrollBarWidth - 4 + 3 * 72, heightInsets + 4 * 80);
+            Rectangle autoResized = ContainerLayout.ResolveResizeBounds(
+                autoStart, autoStart, HitZone.ResizeRight, -69, 0, box, null, metrics, pad, true, desktop, false, 10, true);
+            AssertEqual(new Size(autoStart.Width - 72, heightInsets + 5 * 80), autoResized.Size,
+                "Auto-expand adds enough full rows after stepping down a column");
         }
 
         [DllImport("user32.dll")]
@@ -959,6 +1032,7 @@ namespace DesktopContainer.Tests
                         dlg.HideVeilOnHover = false;
                         dlg.SnapContainers = true;
                         dlg.SnapDistance = 24;
+                        dlg.ResizeInIconSteps = true;
                         dlg.AutoExpandContainers = true;
                         dlg.LockLayout = true;
                         dlg.AutoDisableSnapToGrid = false;
@@ -974,6 +1048,7 @@ namespace DesktopContainer.Tests
                         AssertEqual((int)Math.Round(35 * 255.0 / 100.0), savedCfg.OverlayAlpha, "SettingsDialog saves 35% overlay alpha");
                         AssertTrue(!savedCfg.HideVeilOnHover, "SettingsDialog saves HideVeilOnHover=false");
                         AssertEqual(24, savedCfg.SnapDistance, "SettingsDialog saves SnapDistance=24");
+                        AssertTrue(savedCfg.ResizeInIconSteps, "SettingsDialog saves the whole-cell resize option");
                         AssertTrue(savedCfg.AutoExpandContainers, "SettingsDialog saves AutoExpandContainers=true");
                         AssertTrue(savedCfg.LockLayout, "SettingsDialog saves LockLayout=true");
                         AssertTrue(!savedCfg.AutoDisableSnapToGrid, "SettingsDialog saves AutoDisableSnapToGrid=false");
@@ -985,6 +1060,7 @@ namespace DesktopContainer.Tests
                         AssertEqual(100, dlg.IconSpacingPercent, "ResetToDefaults restores IconSpacingPercent=100");
                         AssertEqual(60, dlg.OverlayOpacityPercent, "ResetToDefaults restores 60% opacity");
                         AssertEqual(10, dlg.SnapDistance, "ResetToDefaults restores 10px snap distance");
+                        AssertTrue(!dlg.ResizeInIconSteps, "ResetToDefaults restores normal resizing");
                         AssertTrue(!dlg.LockLayout, "ResetToDefaults restores LockLayout=false");
                         AssertTrue(!dlg.StartOnWindowsLogin, "ResetToDefaults disables StartOnWindowsLogin");
 

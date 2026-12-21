@@ -148,6 +148,9 @@ namespace DesktopContainer
         [DataMember(Order = 22)]
         public Dictionary<string, string> PreferredMonitorBySetup { get; set; }
 
+        [DataMember(Order = 23)]
+        public bool ResizeInIconSteps { get; set; }
+
         public AppConfig()
         {
             ApplyDefaults();

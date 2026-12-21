@@ -178,9 +178,8 @@ namespace DesktopContainer
 
         private int GetEffectiveIconSizeForLayout()
         {
-            if (_config.DesktopIconSize > 0) return _config.DesktopIconSize;
             if (_lastMetrics.LogicalIconSize > 0) return _lastMetrics.LogicalIconSize;
-            return _baselineDesktopIconSize;
+            return _config.DesktopIconSize > 0 ? _config.DesktopIconSize : _baselineDesktopIconSize;
         }
 
         private int GetEffectivePadding()
@@ -195,8 +194,7 @@ namespace DesktopContainer
         {
             _hasForceRepositionWindow = true;
             _forceRepositionUntilTick = unchecked(Environment.TickCount + 1200);
-            _lastMetrics = _desktop.MeasureIconMetrics(null, _config.DesktopIconSize, _config.IconSpacingPercent, true);
-            RunSync(true, true);
+            RunSync(true);
             UpdateAllFormVisuals();
             _iconResizeSettleTimer.Stop();
             _iconResizeSettleTimer.Start();
@@ -206,7 +204,7 @@ namespace DesktopContainer
         {
             _iconResizeSettleTimer.Stop();
             if (_disposed || !_desktop.IsAvailable) return;
-            RunSync(true, true);
+            RunSync(true);
             UpdateAllFormVisuals();
         }
 
@@ -215,7 +213,7 @@ namespace DesktopContainer
             _wallpaper.RefreshIfChanged();
             _desktop.RefreshHandles();
 
-            List<DesktopIconState> initialIcons = null;
+            _lastMetrics = ContainerLayout.ComputeProportionalIconMetrics(_config.DesktopIconSize, 1.0, _config.IconSpacingPercent);
             if (_desktop.IsAvailable)
             {
                 int liveSize;
@@ -229,12 +227,8 @@ namespace DesktopContainer
                     _desktop.SetDesktopIconSize(_config.DesktopIconSize, _config.AutoDisableSnapToGrid);
                 }
                 _desktop.EnsureDesktopArrangementMode(_config.AutoDisableSnapToGrid);
+                List<DesktopIconState> initialIcons;
                 TryReadDesktopIcons(out initialIcons);
-                _lastMetrics = _desktop.MeasureIconMetrics(initialIcons, _config.DesktopIconSize, _config.IconSpacingPercent, true);
-            }
-            else
-            {
-                _lastMetrics = _desktop.MeasureIconMetrics(null, _config.DesktopIconSize, _config.IconSpacingPercent, false);
             }
 
             bool appliedMonitor = ApplyPreferredMonitor(_monitors);
@@ -247,7 +241,7 @@ namespace DesktopContainer
 
             if (_desktop.IsAvailable)
             {
-                RunSync(true, false, !appliedMonitor);
+                RunSync(true, !appliedMonitor);
                 UpdateAllFormVisuals();
             }
         }
@@ -598,7 +592,8 @@ namespace DesktopContainer
                     _config.AutoExpandContainers,
                     desktopAreas,
                     _config.SnapContainers,
-                    _config.SnapDistance);
+                    _config.SnapDistance,
+                    _config.ResizeInIconSteps);
             }
 
             if (resolved == oldBounds) return;
@@ -816,7 +811,6 @@ namespace DesktopContainer
 
             List<DesktopIconState> icons;
             if (!TryReadDesktopIcons(out icons)) return;
-            _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, false);
 
             Dictionary<string, DesktopIconState> byKey = new Dictionary<string, DesktopIconState>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < icons.Count; i++)
@@ -964,19 +958,13 @@ namespace DesktopContainer
             }
         }
 
-        private void RunSync(bool forceRepositionAll)
-        {
-            RunSync(forceRepositionAll, false);
-        }
-
-        private void RunSync(bool forceRepositionAll, bool forceListViewSpacing, bool restoreLooseIcons = true)
+        private void RunSync(bool forceRepositionAll, bool restoreLooseIcons = true)
         {
             if (!_desktop.IsAvailable) return;
 
             _desktop.EnsureArrangementFlagsIfNeeded(_config.AutoDisableSnapToGrid);
             List<DesktopIconState> icons;
             if (!TryReadDesktopIcons(out icons)) return;
-            _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, forceListViewSpacing);
 
             Dictionary<string, int> oldCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < _config.Containers.Count; i++)
@@ -1001,7 +989,7 @@ namespace DesktopContainer
                 }
                 if (switchedMode)
                 {
-                    RunSync(true, forceListViewSpacing, restoreLooseIcons);
+                    RunSync(true, restoreLooseIcons);
                     UpdateAllFormVisuals();
                     return;
                 }
@@ -1047,7 +1035,8 @@ namespace DesktopContainer
 
         private bool TryReadDesktopIcons(out List<DesktopIconState> icons)
         {
-            if (!_desktop.TryReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent, out icons))
+            IconMetrics metrics;
+            if (!_desktop.TryReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent, out icons, out metrics))
             {
                 _cachedKeyToIndex.Clear();
                 if (!_notifiedIncompleteDesktopRead)
@@ -1062,6 +1051,7 @@ namespace DesktopContainer
                 }
                 return false;
             }
+            _lastMetrics = metrics;
             _notifiedIncompleteDesktopRead = false;
             _iconConfigChangedOnRead |= IconSyncTracker.MigrateLegacyIconKeys(_config, icons);
             if (_needsIconBaseline)
@@ -1108,7 +1098,7 @@ namespace DesktopContainer
             {
                 ConfigStore.Save(_configPath, _config);
             }
-            RunSync(true, false, false);
+            RunSync(true, false);
             UpdateAllFormVisuals();
         }
 
@@ -1436,7 +1426,7 @@ namespace DesktopContainer
                     if (!MoveContainersToMonitor(monitor, _monitors)) return;
                     _config.PreferredMonitorBySetup[setupKey] = monitor.Id;
                     ConfigStore.Save(_configPath, _config);
-                    RunSync(true, false, false);
+                    RunSync(true, false);
                     UpdateAllFormVisuals();
                 };
                 menu.DropDownItems.Add(item);
@@ -1523,6 +1513,7 @@ namespace DesktopContainer
             bool origHideHover = _config.HideVeilOnHover;
             bool origSnap = _config.SnapContainers;
             int origSnapDist = _config.SnapDistance;
+            bool origResizeInIconSteps = _config.ResizeInIconSteps;
             bool origAutoExpand = _config.AutoExpandContainers;
             bool origLock = _config.LockLayout;
             bool origAutoDisableGrid = _config.AutoDisableSnapToGrid;
@@ -1566,6 +1557,7 @@ namespace DesktopContainer
                         _config.HideVeilOnHover = origHideHover;
                         _config.SnapContainers = origSnap;
                         _config.SnapDistance = origSnapDist;
+                        _config.ResizeInIconSteps = origResizeInIconSteps;
                         _config.AutoExpandContainers = origAutoExpand;
                         _config.LockLayout = origLock;
                         _config.AutoDisableSnapToGrid = origAutoDisableGrid;
@@ -1592,7 +1584,7 @@ namespace DesktopContainer
                             }
                             else
                             {
-                                _lastMetrics = _desktop.MeasureIconMetrics(null, _config.DesktopIconSize, _config.IconSpacingPercent, false);
+                                _lastMetrics = ContainerLayout.ComputeProportionalIconMetrics(_config.DesktopIconSize, 1.0, _config.IconSpacingPercent);
                             }
                         }
                         UpdateAllFormVisuals();
@@ -1659,7 +1651,7 @@ namespace DesktopContainer
                 }
                 else
                 {
-                    _lastMetrics = _desktop.MeasureIconMetrics(null, _config.DesktopIconSize, _config.IconSpacingPercent, false);
+                    _lastMetrics = ContainerLayout.ComputeProportionalIconMetrics(_config.DesktopIconSize, 1.0, _config.IconSpacingPercent);
                 }
             }
 
@@ -1774,7 +1766,6 @@ namespace DesktopContainer
         {
             List<DesktopIconState> icons;
             if (!TryReadDesktopIcons(out icons)) return;
-            _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, false);
             Dictionary<int, Point> moves = IconSyncTracker.ComputeUnparkOnExitMoves(_config, icons, _lastMetrics);
             foreach (KeyValuePair<int, Point> move in moves)
             {
@@ -1797,7 +1788,6 @@ namespace DesktopContainer
             {
                 List<DesktopIconState> icons;
                 if (!TryReadDesktopIcons(out icons)) return;
-                _lastMetrics = _desktop.MeasureIconMetrics(icons, _config.DesktopIconSize, _config.IconSpacingPercent, false);
                 AppConfig single = new AppConfig();
                 single.IconPadding = _config.IconPadding;
                 single.DesktopIconSize = _config.DesktopIconSize;
