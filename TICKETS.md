@@ -6,6 +6,6 @@
 
 [ ] T4 - revert settings on exit (e.g. automatic icon placement, show/relocate hidden icons, icon size)
 
-[ ] T5 - export/import configuration including container and icon positions. Add "Import" and "Export" buttons in settings dialog for that
+[x] T5 - export/import configuration including container and icon positions. Add "Import" and "Export" buttons in settings dialog for that
 
-[ ] T6 - live preview while dragging, so that the icons are pushed to the next position and the user can see the result of dragging before dropping. If that is not possible, check if an indicator (e.g. a small line) could be shown where the icon would be inserted
+[x] T6 - show an insertion marker while dragging a single desktop icon over a container

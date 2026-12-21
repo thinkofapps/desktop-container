@@ -615,6 +615,15 @@ namespace DesktopContainer
             behHeader.AutoSize = true;
             behaviorCard.Controls.Add(behHeader);
 
+            behaviorCard.Controls.Add(CreateLayoutFileButton("Import...", new Point(216, 8), inputBg, cardBorder, delegate
+            {
+                if (ImportLayoutRequested != null) ImportLayoutRequested();
+            }));
+            behaviorCard.Controls.Add(CreateLayoutFileButton("Export...", new Point(308, 8), inputBg, cardBorder, delegate
+            {
+                if (ExportLayoutRequested != null) ExportLayoutRequested();
+            }));
+
             _snapCheck = new CheckBox();
             _snapCheck.Text = "Enable container snapping";
             _snapCheck.Checked = cfg.SnapContainers;
@@ -780,6 +789,25 @@ namespace DesktopContainer
             _autoDisableGridCheck.CheckedChanged += delegate { RaiseLivePreview(); };
 
             _suppressEvents = false;
+        }
+
+        internal Action ImportLayoutRequested;
+        internal Action ExportLayoutRequested;
+
+        private static Button CreateLayoutFileButton(string text, Point location, Color background, Color border, Action onClick)
+        {
+            Button button = new Button
+            {
+                Text = text,
+                Location = location,
+                Size = new Size(86, 26),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = background,
+                ForeColor = Color.White
+            };
+            button.FlatAppearance.BorderColor = border;
+            button.Click += delegate { onClick(); };
+            return button;
         }
 
         protected override void OnHandleCreated(EventArgs e)

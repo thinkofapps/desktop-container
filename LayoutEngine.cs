@@ -1271,6 +1271,38 @@ namespace DesktopContainer
             return Math.Max(0, Math.Min(maxAfterRemove, rawIndex));
         }
 
+        internal static Rectangle ComputeDropMarker(ContainerModel container, Point iconPosition, string iconKey,
+            IconMetrics metrics, int padding, bool autoExpand)
+        {
+            int currentIndex = container.Icons.FindIndex(delegate(string key)
+            {
+                return string.Equals(key, iconKey, StringComparison.OrdinalIgnoreCase);
+            });
+            int index = ComputeDropInsertIndex(container, iconPosition, currentIndex, metrics, padding, autoExpand);
+            if (index == currentIndex) return Rectangle.Empty;
+
+            ContainerGridInfo grid = ComputeContainerGridInfo(container, metrics, padding, autoExpand);
+            int row = index / grid.Columns - grid.ClampedScrollRow;
+            int col = index % grid.Columns;
+            if (currentIndex >= 0 && currentIndex < index)
+            {
+                // A forward reorder puts the dragged icon after the current occupant of the destination slot.
+                col++;
+            }
+            if (row == grid.VisibleRows && col == 0)
+            {
+                row--;
+                col = grid.Columns;
+            }
+            if (row < 0 || row >= grid.VisibleRows) return Rectangle.Empty;
+
+            int cellH = Math.Max(32, metrics.CellHeight);
+            int x = container.X + ComputeLeftCellMargin(padding) + col * Math.Max(28, metrics.CellWidth);
+            int y = container.Y + TitleBarHeight + Math.Max(4, padding) + row * cellH;
+            Rectangle marker = new Rectangle(x - 2, y + cellH / 4, 4, cellH / 2);
+            return Rectangle.Intersect(marker, GetVeilBounds(container, metrics, padding, autoExpand));
+        }
+
         public static ContainerModel FindContainerAtPoint(IList<ContainerModel> containers, Point screenPt)
         {
             if (containers == null) return null;

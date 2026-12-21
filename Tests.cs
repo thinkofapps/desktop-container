@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -42,6 +43,7 @@ namespace DesktopContainer.Tests
         private static int Main()
         {
             TestConfigPersistenceAndRecovery();
+            TestLayoutExportAndImport();
             TestMonitorPreferenceAndPlacement();
             TestHitTestingAndResize();
             TestIconSlotLayoutAndReflow();
@@ -57,6 +59,7 @@ namespace DesktopContainer.Tests
             TestWallpaperExactSlicePainting();
             TestContainerVsGlobalMenus();
             TestContainerIconReordering();
+            TestDropMarker();
 
             Console.WriteLine(string.Format("Results: {0} passed, {1} failed", _passed, _failed));
             return _failed == 0 ? 0 : 1;
@@ -127,6 +130,77 @@ namespace DesktopContainer.Tests
             {
                 if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
+        }
+
+        private static void TestLayoutExportAndImport()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "DesktopContainer-layout-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                AppConfig config = new AppConfig { ResizeInIconSteps = true };
+                ContainerModel box = new ContainerModel { Id = "tools", X = -750, Y = 40, Width = 260, Height = 180, ScrollRow = 2 };
+                box.Icons.AddRange(new[] { "file:second", "file:first" });
+                config.Containers.Add(box);
+                config.KnownIcons["file:loose"] = new SavedPoint(30, 60);
+                DesktopIconState loose = new DesktopIconState { Key = "file:loose", Index = 4, X = 270, Y = 310 };
+                ConfigStore.ExportLayout(path, config.SnapshotIconPositions(new[] { loose }));
+                AssertEqual(30, config.KnownIcons["file:loose"].X, "Exporting positions leaves the live configuration unchanged");
+
+                AppConfig restored = ConfigStore.ImportLayout(path);
+                AssertEqual(box.Bounds, restored.Containers[0].Bounds, "Import restores container bounds and negative coordinates");
+                AssertEqual("file:second,file:first", string.Join(",", restored.Containers[0].Icons), "Import preserves icon order");
+                AssertEqual(2, restored.Containers[0].ScrollRow, "Import preserves the visible row");
+                AssertTrue(restored.ResizeInIconSteps, "Import restores global settings");
+                loose.X = 33;
+                loose.Y = 44;
+                IconMetrics metrics = ContainerLayout.ComputeProportionalIconMetrics(48, 1.0, 100);
+                SyncPlan plan = new IconSyncTracker().Reconcile(restored, new[] { loose }, metrics, true);
+                AssertEqual(new Point(270, 310), plan.IconMoves[loose.Index], "Reconciliation restores the loose icon to its exported position");
+
+                ConfigStore.ExportLayout(path, restored);
+                AssertEqual("tools", ConfigStore.ImportLayout(path).Containers[0].Id, "Export can replace an existing layout file");
+
+                File.WriteAllText(path, "{\"Containers\":[]}");
+                bool rejected = false;
+                try { ConfigStore.ImportLayout(path); }
+                catch (System.Runtime.Serialization.SerializationException) { rejected = true; }
+                AssertTrue(rejected, "Import rejects an unrelated JSON file instead of substituting defaults");
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
+        private static void TestDropMarker()
+        {
+            IconMetrics metrics = ContainerLayout.FitNativeIconSpacing(
+                ContainerLayout.ComputeProportionalIconMetrics(24, 1.0, 100), new Size(67, 67));
+            const int pad = 12;
+            int margin = ContainerLayout.ComputeLeftCellMargin(pad);
+            ContainerModel box = new ContainerModel
+            {
+                X = -500, Y = 100, Width = margin * 2 + metrics.CellWidth * 3 + 12, Height = 140
+            };
+            box.Icons.AddRange(new[] { "a", "b", "c", "d", "e", "f" });
+            box.ScrollRow = 1;
+            Dictionary<string, Point> slots = ContainerLayout.ComputeContainerIconSlots(box, metrics, pad);
+
+            Rectangle between = ContainerLayout.ComputeDropMarker(box, slots["e"], "loose", metrics, pad, false);
+            AssertEqual(box.X + margin + metrics.CellWidth, between.Left + between.Width / 2,
+                "A cross-container drop points to the insertion boundary in the visible scrolled row");
+            AssertTrue(between.Top > box.Y + ContainerLayout.TitleBarHeight, "Marker stays below the title bar");
+
+            Rectangle forward = ContainerLayout.ComputeDropMarker(box, slots["e"], "d", metrics, pad, false);
+            AssertEqual(between.X + metrics.CellWidth, forward.X, "Forward reorder places the marker after the occupant");
+            AssertEqual(Rectangle.Empty, ContainerLayout.ComputeDropMarker(box, slots["e"], "e", metrics, pad, false),
+                "The marker is hidden for a drop back in the original slot");
+
+            Point afterLast = new Point(slots["f"].X + metrics.CellWidth, slots["f"].Y);
+            Rectangle append = ContainerLayout.ComputeDropMarker(box, afterLast, "loose", metrics, pad, false);
+            AssertEqual(forward.X + metrics.CellWidth, append.X, "Appending to a full visible row marks its end");
+            AssertEqual("a,b,c,d,e,f", string.Join(",", box.Icons), "Preview never edits the saved order");
+            AssertEqual(1, box.ScrollRow, "Preview never changes the scroll position");
         }
 
         private static void TestDesktopIconSnapshotAndIdentity()
@@ -1013,6 +1087,11 @@ namespace DesktopContainer.Tests
                     AppConfig initialCfg = ConfigStore.Load(tempPath);
                     using (SettingsDialog dlg = new SettingsDialog(initialCfg))
                     {
+                        Panel layoutCard = dlg.Controls.OfType<Panel>().FirstOrDefault(card =>
+                            card.Controls.OfType<Label>().Any(label => label.Text == "Layout & Desktop Behavior"));
+                        AssertTrue(layoutCard != null && layoutCard.Controls.OfType<Button>().Any(b => b.Text == "Import...") &&
+                            layoutCard.Controls.OfType<Button>().Any(b => b.Text == "Export..."),
+                            "Settings exposes both layout file actions");
                         AssertEqual("Midnight Slate", dlg.SelectedTheme.Name, "SettingsDialog loads initial global theme");
                         AssertEqual(60, dlg.OverlayOpacityPercent, "SettingsDialog loads initial 60% opacity");
                         AssertEqual(0, dlg.DesktopIconSize, "SettingsDialog loads initial DesktopIconSize=0 (keep current)");

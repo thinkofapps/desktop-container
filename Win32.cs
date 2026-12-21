@@ -175,6 +175,7 @@ namespace DesktopContainer
         public const int LVM_SETITEMPOSITION = LVM_FIRST + 15;
         public const int LVM_GETITEMSTATE = LVM_FIRST + 44;
         public const int LVM_GETITEMSPACING = LVM_FIRST + 51;
+        public const int LVM_GETSELECTEDCOUNT = LVM_FIRST + 50;
         public const int LVM_SETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 54;
         public const int LVM_GETEXTENDEDLISTVIEWSTYLE = LVM_FIRST + 55;
 
@@ -304,6 +305,26 @@ namespace DesktopContainer
 
         [DllImport("user32.dll")]
         public static extern IntPtr WindowFromPoint(POINT point);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GUITHREADINFO
+        {
+            public int Size;
+            public int Flags;
+            public IntPtr Active;
+            public IntPtr Focus;
+            public IntPtr Capture;
+            public IntPtr MenuOwner;
+            public IntPtr MoveSize;
+            public IntPtr Caret;
+            public RECT CaretRect;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
 
         [DllImport("user32.dll")]
         public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);

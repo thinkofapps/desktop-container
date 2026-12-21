@@ -7,6 +7,7 @@ using System.IO;
 using System.Runtime.Serialization;
 using System.Security;
 using System.Windows.Forms;
+using System.Xml;
 
 namespace DesktopContainer
 {
@@ -17,7 +18,7 @@ namespace DesktopContainer
         private AppConfig _config;
         private readonly DesktopManager _desktop = new DesktopManager();
         private readonly WallpaperProvider _wallpaper = new WallpaperProvider();
-        private readonly IconSyncTracker _syncTracker = new IconSyncTracker();
+        private IconSyncTracker _syncTracker = new IconSyncTracker();
         private readonly List<ContainerForm> _forms = new List<ContainerForm>();
         private readonly List<ContainerVeilForm> _veils = new List<ContainerVeilForm>();
         private readonly HashSet<IntPtr> _containerHandles = new HashSet<IntPtr>();
@@ -25,6 +26,7 @@ namespace DesktopContainer
         private bool _displayChangePending;
 
         private readonly Dictionary<string, int> _cachedKeyToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private IList<DesktopIconState> _cachedIcons;
         private IconMetrics _lastMetrics;
         private int _baselineDesktopIconSize = 48;
         private bool _capturedBaselineIconSize;
@@ -53,6 +55,10 @@ namespace DesktopContainer
         private Point _recentUserDropScreenPt;
         private int _recentUserDropUntilTick;
         private bool _hasRecentUserDrop;
+        private DesktopIconState _previewIcon;
+        private Point _previewStart;
+        private bool _previewDragConfirmed;
+        private DropMarkerForm _dropMarker;
 
         private int _wallpaperPollCounter;
         private bool _notifiedOffscreenFallback;
@@ -93,6 +99,36 @@ namespace DesktopContainer
                     cp.ExStyle |= Win32.WS_EX_TOOLWINDOW;
                     return cp;
                 }
+            }
+        }
+
+        private sealed class DropMarkerForm : Form
+        {
+            public DropMarkerForm()
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                TopMost = true;
+                BackColor = Color.FromArgb(32, 32, 36);
+                Opacity = 0.97;
+            }
+
+            protected override bool ShowWithoutActivation { get { return true; } }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE;
+                    return cp;
+                }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.FillRectangle(Brushes.White, 1, 1, Math.Max(1, ClientSize.Width - 2), Math.Max(1, ClientSize.Height - 2));
             }
         }
 
@@ -208,7 +244,7 @@ namespace DesktopContainer
             UpdateAllFormVisuals();
         }
 
-        private void InitializeDesktopAndContainers()
+        private void InitializeDesktopAndContainers(bool restoreImportedLayout = false)
         {
             _wallpaper.RefreshIfChanged();
             _desktop.RefreshHandles();
@@ -228,10 +264,18 @@ namespace DesktopContainer
                 }
                 _desktop.EnsureDesktopArrangementMode(_config.AutoDisableSnapToGrid);
                 List<DesktopIconState> initialIcons;
-                TryReadDesktopIcons(out initialIcons);
+                if (TryReadDesktopIcons(out initialIcons) && restoreImportedLayout)
+                {
+                    foreach (DesktopIconState icon in initialIcons)
+                    {
+                        if (!_config.KnownIcons.ContainsKey(icon.Key))
+                            _config.KnownIcons.Add(icon.Key, new SavedPoint(icon.X, icon.Y));
+                    }
+                    _iconConfigChangedOnRead = true;
+                }
             }
 
-            bool appliedMonitor = ApplyPreferredMonitor(_monitors);
+            bool appliedMonitor = !restoreImportedLayout && ApplyPreferredMonitor(_monitors);
             if (appliedMonitor || ContainerLayout.SanitizeContainerPlacements(_config.Containers, ContainerLayout.GetDesktopAreasSafe()))
             {
                 ConfigStore.Save(_configPath, _config);
@@ -412,6 +456,8 @@ namespace DesktopContainer
             else if (!_wasLeftMouseDown && leftDown)
             {
                 _mouseDragDownPt = _hasLastIdleCursorPt ? _lastIdleCursorPt : curPt;
+                BeginDropPreview(_mouseDragDownPt);
+                if (_previewIcon == null && curPt != _mouseDragDownPt) BeginDropPreview(curPt);
             }
             else if (_wasLeftMouseDown && !leftDown && !_isDragging && !_isContextMenuOpen)
             {
@@ -420,11 +466,84 @@ namespace DesktopContainer
                 _postDropTimer.Start();
             }
             _wasLeftMouseDown = leftDown;
+            UpdateDropPreview(curPt, leftDown);
 
             if (!_isContextMenuOpen)
             {
                 RefreshVeilHoverAtCurrentCursor();
             }
+        }
+
+        private void BeginDropPreview(Point cursor)
+        {
+            if (_isDragging || _isContextMenuOpen || _activeSettingsDialog != null || _cachedIcons == null ||
+                !_desktop.IsAvailable || Win32.WindowFromPoint(new Win32.POINT(cursor.X, cursor.Y)) != _desktop.ListViewHandle)
+                return;
+
+            foreach (DesktopIconState icon in _cachedIcons)
+            {
+                if (icon.Bounds.Contains(cursor) && !ContainerLayout.IsParkedPosition(icon.X, icon.Y))
+                {
+                    _previewIcon = icon;
+                    _previewStart = cursor;
+                    return;
+                }
+            }
+        }
+
+        private void UpdateDropPreview(Point cursor, bool leftDown)
+        {
+            if (!leftDown || _isDragging || _isContextMenuOpen || _activeSettingsDialog != null ||
+                _previewIcon == null || (_previewDragConfirmed && !_desktop.HasDesktopMouseCapture()))
+            {
+                _previewIcon = null;
+                _previewDragConfirmed = false;
+                SetDropMarker(Rectangle.Empty);
+                return;
+            }
+
+            int dx = cursor.X - _previewStart.X;
+            int dy = cursor.Y - _previewStart.Y;
+            if (!_previewDragConfirmed)
+            {
+                Size drag = SystemInformation.DragSize;
+                if (Math.Abs(dx) <= drag.Width / 2 && Math.Abs(dy) <= drag.Height / 2) return;
+                if (!_desktop.HasDesktopMouseCapture()) return;
+                if (!_desktop.IsOnlySelectedIcon(_previewIcon.Index))
+                {
+                    _previewIcon = null;
+                    return;
+                }
+                _previewDragConfirmed = true;
+            }
+
+            Point originalCenter = _previewIcon.Center;
+            ContainerModel target = ContainerLayout.FindContainerAtPoint(_config.Containers,
+                new Point(originalCenter.X + dx, originalCenter.Y + dy));
+            int pad = GetEffectivePadding();
+            if (target == null || !ContainerLayout.GetVeilBounds(target, _lastMetrics, pad, _config.AutoExpandContainers).Contains(cursor) ||
+                !_desktop.IsDesktopWindow(Win32.WindowFromPoint(new Win32.POINT(cursor.X, cursor.Y)), _containerHandles))
+            {
+                SetDropMarker(Rectangle.Empty);
+                return;
+            }
+
+            // While Explorer is dragging, it has not yet written the icon's new position.
+            Point projected = new Point(_previewIcon.X + dx, _previewIcon.Y + dy);
+            SetDropMarker(ContainerLayout.ComputeDropMarker(target, projected, _previewIcon.Key,
+                _lastMetrics, pad, _config.AutoExpandContainers));
+        }
+
+        private void SetDropMarker(Rectangle marker)
+        {
+            if (marker.Width <= 0 || marker.Height <= 0)
+            {
+                if (_dropMarker != null && _dropMarker.Visible) _dropMarker.Hide();
+                return;
+            }
+            if (_dropMarker == null) _dropMarker = new DropMarkerForm();
+            if (_dropMarker.Bounds != marker) _dropMarker.Bounds = marker;
+            if (!_dropMarker.Visible) _dropMarker.Show();
         }
 
         private void RecordUserMouseRelease(Point releasePt)
@@ -1038,7 +1157,7 @@ namespace DesktopContainer
             IconMetrics metrics;
             if (!_desktop.TryReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent, out icons, out metrics))
             {
-                _cachedKeyToIndex.Clear();
+                UpdateCachedIconIndices(null);
                 if (!_notifiedIncompleteDesktopRead)
                 {
                     _notifiedIncompleteDesktopRead = true;
@@ -1069,6 +1188,7 @@ namespace DesktopContainer
 
         private void UpdateCachedIconIndices(IList<DesktopIconState> icons)
         {
+            _cachedIcons = icons;
             _cachedKeyToIndex.Clear();
             if (icons == null) return;
             for (int i = 0; i < icons.Count; i++)
@@ -1524,12 +1644,21 @@ namespace DesktopContainer
                 _activeSettingsDialog = dlg;
                 try
                 {
+                    bool imported = false;
+                    dlg.ImportLayoutRequested = delegate
+                    {
+                        imported = ImportLayout(dlg);
+                        if (imported) dlg.DialogResult = DialogResult.OK;
+                    };
+                    dlg.ExportLayoutRequested = delegate { ExportLayout(dlg); };
                     dlg.LivePreviewChanged = delegate
                     {
                         ApplyGlobalSettingsFromDialog(dlg, false, origLiveIconSize);
                     };
 
-                    if (dlg.ShowDialog() == DialogResult.OK)
+                    DialogResult result = dlg.ShowDialog();
+                    if (imported) return;
+                    if (result == DialogResult.OK)
                     {
                         ApplyGlobalSettingsFromDialog(dlg, true, origLiveIconSize, true, origStartOnWindowsLogin);
                         if (_desktop.IsAvailable && (_config.DesktopIconSize != origIconSize || _config.IconSpacingPercent != origIconSpacing))
@@ -1597,6 +1726,93 @@ namespace DesktopContainer
             }
         }
 
+        private const string LayoutFileFilter = "Desktop Container layout (*.json)|*.json";
+        private string ImportBackupPath { get { return _configPath + ".before-import.json"; } }
+
+        private void ExportLayout(SettingsDialog owner)
+        {
+            using (SaveFileDialog file = new SaveFileDialog { Filter = LayoutFileFilter, FileName = "Desktop Container layout.json", DefaultExt = "json" })
+            {
+                if (file.ShowDialog(owner) != DialogResult.OK) return;
+                TryLayoutFileOperation(owner, "export", delegate
+                {
+                    string path = Path.GetFullPath(file.FileName);
+                    string activePath = Path.GetFullPath(_configPath);
+                    if (string.Equals(path, activePath, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(path, activePath + ".bak", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(path, activePath + ".tmp", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(path, Path.GetFullPath(ImportBackupPath), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Choose a filename other than the active configuration or its backup.");
+
+                    List<DesktopIconState> icons;
+                    IconMetrics metrics;
+                    if (!_desktop.TryReadDesktopIcons(_config.DesktopIconSize, _config.IconSpacingPercent, out icons, out metrics))
+                        throw new InvalidDataException("Explorer did not provide the desktop icon positions. Try again when the desktop is available.");
+                    ConfigStore.ExportLayout(path, _config.SnapshotIconPositions(icons));
+                });
+            }
+        }
+
+        private bool ImportLayout(SettingsDialog owner)
+        {
+            using (OpenFileDialog file = new OpenFileDialog { Filter = LayoutFileFilter })
+            {
+                if (file.ShowDialog(owner) != DialogResult.OK) return false;
+                AppConfig imported = null;
+                if (!TryLayoutFileOperation(owner, "read", delegate { imported = ConfigStore.ImportLayout(file.FileName); }))
+                    return false;
+                if (MessageBox.Show(owner,
+                    "Replace the current settings and layout? Matching desktop icons will be repositioned.\n\n" +
+                    "The current layout will be backed up to:\n" + Path.GetFullPath(ImportBackupPath),
+                    "Import Desktop Container layout", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    return false;
+
+                List<DesktopIconState> icons;
+                if (!TryReadDesktopIcons(out icons)) return false;
+                ContainerLayout.SanitizeContainerPlacements(imported.Containers, ContainerLayout.GetDesktopAreasSafe());
+                if (!TryLayoutFileOperation(owner, "import", delegate
+                {
+                    ConfigStore.ExportLayout(ImportBackupPath, _config.SnapshotIconPositions(icons));
+                    ConfigStore.Save(_configPath, imported);
+                })) return false;
+
+                foreach (KeyValuePair<int, Point> move in IconSyncTracker.ComputeUnparkOnExitMoves(_config, icons, _lastMetrics))
+                    ApplyIconPositionChecked(move.Key, move.Value.X, move.Value.Y);
+
+                bool previousStartupSetting = _config.StartOnWindowsLogin;
+                _config = imported;
+                _syncTracker = new IconSyncTracker();
+                _needsIconBaseline = false;
+                _hasRecentUserDrop = false;
+                _hasForceRepositionWindow = false;
+                _postDropTimer.Stop();
+                _iconResizeSettleTimer.Stop();
+                UpdateStartupRegistration(owner, previousStartupSetting);
+                TryLayoutFileOperation(owner, "apply", delegate { InitializeDesktopAndContainers(true); });
+                return true;
+            }
+        }
+
+        private static bool TryLayoutFileOperation(IWin32Window owner, string action, Action operation)
+        {
+            Exception error;
+            try
+            {
+                operation();
+                return true;
+            }
+            catch (InvalidDataException ex) { error = ex; }
+            catch (IOException ex) { error = ex; }
+            catch (UnauthorizedAccessException ex) { error = ex; }
+            catch (SecurityException ex) { error = ex; }
+            catch (SerializationException ex) { error = ex; }
+            catch (XmlException ex) { error = ex; }
+            Trace.TraceWarning("Could not {0} the layout: {1}", action, error);
+            MessageBox.Show(owner, "Could not " + action + " the layout.\n\n" + error.Message,
+                "Desktop Container", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+
         internal void ApplyGlobalSettingsFromDialog(SettingsDialog dlg, bool saveToDisk)
         {
             ApplyGlobalSettingsFromDialog(dlg, saveToDisk, _baselineDesktopIconSize);
@@ -1661,22 +1877,28 @@ namespace DesktopContainer
             {
                 if (syncStartupRegistration)
                 {
-                    try
-                    {
-                        StartupRegistration.SetEnabled(_config.StartOnWindowsLogin, _configPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        _config.StartOnWindowsLogin = originalStartOnWindowsLogin;
-                        MessageBox.Show(
-                            "Could not update the Windows sign-in startup setting.\r\n\r\n" + ex.Message,
-                            "Desktop Container",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Error);
-                    }
+                    UpdateStartupRegistration(dlg, originalStartOnWindowsLogin);
                 }
                 ConfigStore.Save(_configPath, _config);
             }
+        }
+
+        private void UpdateStartupRegistration(IWin32Window owner, bool originalSetting)
+        {
+            Exception error;
+            try
+            {
+                StartupRegistration.SetEnabled(_config.StartOnWindowsLogin, _configPath);
+                return;
+            }
+            catch (IOException ex) { error = ex; }
+            catch (UnauthorizedAccessException ex) { error = ex; }
+            catch (SecurityException ex) { error = ex; }
+            catch (InvalidOperationException ex) { error = ex; }
+            _config.StartOnWindowsLogin = originalSetting;
+            _iconConfigChangedOnRead = true;
+            MessageBox.Show(owner, "Could not update the Windows sign-in startup setting.\r\n\r\n" + error.Message,
+                "Desktop Container", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
         private void CreateContainerWithDialog(Rectangle bounds, string defaultTitle, bool defaultFallback)
@@ -1886,6 +2108,8 @@ namespace DesktopContainer
 
         private void DisposeDesktopResources()
         {
+            if (_dropMarker != null) _dropMarker.Dispose();
+
             for (int i = 0; i < _veils.Count; i++)
             {
                 if (_veils[i].IsHandleCreated)

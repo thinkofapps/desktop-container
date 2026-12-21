@@ -13,6 +13,16 @@ namespace DesktopContainer
 {
     public static class ConfigStore
     {
+        [DataContract]
+        private sealed class LayoutExport
+        {
+            [DataMember(IsRequired = true, Order = 1)]
+            public int LayoutExportVersion;
+
+            [DataMember(IsRequired = true, Order = 2)]
+            public AppConfig Configuration;
+        }
+
         public static string GetDefaultConfigPath()
         {
             return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "containers.json");
@@ -112,14 +122,10 @@ namespace DesktopContainer
                 throw new IOException("Cannot safely replace the current configuration: " + filePath, readError);
             }
 
-            using (MemoryStream ms = new MemoryStream())
+            using (MemoryStream stream = new MemoryStream())
             {
-                using (var writer = JsonReaderWriterFactory.CreateJsonWriter(ms, Encoding.UTF8, true, true, "  "))
-                {
-                    serializer.WriteObject(writer, config);
-                    writer.Flush();
-                }
-                File.WriteAllBytes(tempPath, ms.ToArray());
+                WriteJson(stream, serializer, config);
+                File.WriteAllBytes(tempPath, stream.ToArray());
             }
 
             if (!primaryIsMissing)
@@ -129,6 +135,47 @@ namespace DesktopContainer
             else
             {
                 File.Move(tempPath, filePath);
+            }
+        }
+
+        internal static void ExportLayout(string filePath, AppConfig config)
+        {
+            string tempPath = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                using (FileStream stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    WriteJson(stream, CreateSerializer(typeof(LayoutExport)),
+                        new LayoutExport { LayoutExportVersion = 1, Configuration = config });
+                }
+                if (File.Exists(filePath))
+                    File.Replace(tempPath, filePath, null);
+                else
+                    File.Move(tempPath, filePath);
+            }
+            finally
+            {
+                if (File.Exists(tempPath)) File.Delete(tempPath);
+            }
+        }
+
+        internal static AppConfig ImportLayout(string filePath)
+        {
+            using (FileStream stream = File.OpenRead(filePath))
+            {
+                LayoutExport export = CreateSerializer(typeof(LayoutExport)).ReadObject(stream) as LayoutExport;
+                if (export == null || export.LayoutExportVersion != 1 || export.Configuration == null)
+                    throw new InvalidDataException("This file is not a supported Desktop Container layout export.");
+                NormalizeConfig(export.Configuration);
+                return export.Configuration;
+            }
+        }
+
+        private static void WriteJson(Stream stream, DataContractJsonSerializer serializer, object value)
+        {
+            using (var writer = JsonReaderWriterFactory.CreateJsonWriter(stream, Encoding.UTF8, false, true, "  "))
+            {
+                serializer.WriteObject(writer, value);
             }
         }
 
@@ -257,11 +304,11 @@ namespace DesktopContainer
             return config;
         }
 
-        private static DataContractJsonSerializer CreateSerializer()
+        private static DataContractJsonSerializer CreateSerializer(Type type = null)
         {
             DataContractJsonSerializerSettings settings = new DataContractJsonSerializerSettings();
             settings.UseSimpleDictionaryFormat = true;
-            return new DataContractJsonSerializer(typeof(AppConfig), settings);
+            return new DataContractJsonSerializer(type ?? typeof(AppConfig), settings);
         }
     }
 }

@@ -121,6 +121,24 @@ namespace DesktopContainer
             return false;
         }
 
+        internal bool IsOnlySelectedIcon(int index)
+        {
+            IntPtr count;
+            IntPtr state;
+            return IsAvailable &&
+                Win32.SendMessageTimeout(_hListView, Win32.LVM_GETSELECTEDCOUNT, IntPtr.Zero, IntPtr.Zero,
+                    Win32.SMTO_ABORTIFHUNG, 30, out count) != IntPtr.Zero && count == new IntPtr(1) &&
+                Win32.SendMessageTimeout(_hListView, Win32.LVM_GETITEMSTATE, new IntPtr(index), new IntPtr(Win32.LVIS_SELECTED),
+                    Win32.SMTO_ABORTIFHUNG, 30, out state) != IntPtr.Zero && (state.ToInt32() & Win32.LVIS_SELECTED) != 0;
+        }
+
+        internal bool HasDesktopMouseCapture()
+        {
+            uint thread = Win32.GetWindowThreadProcessId(_hListView, IntPtr.Zero);
+            Win32.GUITHREADINFO info = new Win32.GUITHREADINFO { Size = Marshal.SizeOf(typeof(Win32.GUITHREADINFO)) };
+            return thread != 0 && Win32.GetGUIThreadInfo(thread, ref info) && info.Capture != IntPtr.Zero;
+        }
+
         public void AttachContainerWindow(IntPtr hwndContainer, Rectangle screenBounds, byte alpha)
         {
             if (hwndContainer == IntPtr.Zero) return;

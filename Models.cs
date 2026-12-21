@@ -151,6 +151,15 @@ namespace DesktopContainer
         [DataMember(Order = 23)]
         public bool ResizeInIconSteps { get; set; }
 
+        internal AppConfig SnapshotIconPositions(IList<DesktopIconState> icons)
+        {
+            AppConfig snapshot = (AppConfig)MemberwiseClone();
+            snapshot.KnownIcons = new Dictionary<string, SavedPoint>(KnownIcons, StringComparer.OrdinalIgnoreCase);
+            foreach (DesktopIconState icon in icons)
+                snapshot.KnownIcons[icon.Key] = new SavedPoint(icon.X, icon.Y);
+            return snapshot;
+        }
+
         public AppConfig()
         {
             ApplyDefaults();

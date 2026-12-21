@@ -13,6 +13,9 @@ A lightweight, portable Windows-native desktop organizer. It places translucent,
 
 To resize by icon cells instead, enable **Resize containers in whole icon rows and columns** under **Settings → Layout & Desktop Behavior**. Each step uses the current icon size and label spacing. The option replaces pixel and magnetic snapping when resizing only; moving containers is unchanged. Minimum sizes, desktop bounds, and the gap between containers still apply.
 
+- **Layout export and import**: Use **Export** in **Settings** to save a JSON copy of the current settings, container bounds and icon order, and desktop icon positions. **Import** opens one of these exports and asks before replacing your layout. A separate `containers.json.before-import.json` backup is kept beside the active configuration. Icons are matched by Windows identity, so restoring on the same PC works best. The export does not copy files or shortcuts.
+- **Drop preview**: When dragging a single desktop icon over a container, a short insertion marker shows where it would land. The marker clears when you leave the container, release the mouse, or cancel the drag. Explorer still handles the drag, and other icons move only after the drop.
+
 ## Build & Run
 Run `build.bat` (or `powershell -ExecutionPolicy Bypass -File build.ps1`) to compile `bin\DesktopContainer.exe` using the built-in Windows C# compiler (`csc.exe`).
 Launch `bin\DesktopContainer.exe` directly — no installation required. Control global options from the **Desktop Container** system tray icon.
